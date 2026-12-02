@@ -1,5 +1,6 @@
 import streamlit as st
 import time, os, shutil, traceback
+import re
 from datetime import datetime
 from utils.PathUtils import *
 from utils.DataUtils import gen_video_config, merge_b50_data
@@ -24,6 +25,7 @@ if "save_id" in st.session_state:
 
 username = st.session_state.get("username", None)
 save_id = st.session_state.get("save_id", None)
+bind_archive_state(st.session_state, username, save_id)
 # 声明成 dict 而不是 None：这是模块级变量，函数与 @st.fragment 里读到的是它的
 # **声明类型**，判空守卫的窄化带不进那些作用域——保持 None 的话每处
 # current_paths['x'] 都要再摊一条"None 不可下标"（实测 7 页 37 条）。
@@ -72,9 +74,7 @@ with st.container(border=True):
                 if st.button("使用此存档", help="（只需要点击一次！）", width='stretch', icon="▶️"):
                     if selected_save_id:
                         st.session_state.save_id = selected_save_id
-                        # 缺失汇总与挂起的素材扫描都指向旧存档的文件路径，切档后一并作废
-                        st.session_state.pop('vc_missing_report', None)
-                        st.session_state.pop('vc_pending_scan', None)
+                        bind_archive_state(st.session_state, username, selected_save_id)
                         st.rerun()
                     else:
                         st.error("存档路径无效！", icon="❌")
@@ -115,14 +115,17 @@ def refresh_main_image_paths(config_path, username, save_id, max_order_id=None):
         if "main_image" in clip:
             current_image_path = clip["main_image"]
             # 通过当前路径提取出文件名部分，文件名是 Best_1.png 的格式
-            file_name = current_image_path.split("\\")[-1]  # 获取文件名部分（如 Best_1.png）
-            
+            file_name = os.path.basename(current_image_path)  # 获取文件名部分（如 Best_1.png）
+
             # 文件名始终是 Best_ + 顺序ID（Best_1.png, Best_2.png）
-            # order_id = file_name.split("_")[1].split(".")[0]  # 提取顺序ID
-            
+            # 用正则解析，避免非标准文件名（大小写、多余下划线、多扩展名）导致崩溃
+            match = re.match(r'^Best_(\d+)', file_name, re.IGNORECASE)
+            if not match:
+                raise overflowErr(f"文件名格式不正确（应为 Best_<序号>.png）：{file_name}")
+
             try:
                 # 提取顺序ID
-                order_id = int(file_name.split("_")[1].split(".")[0])
+                order_id = int(match.group(1))
                 if order_id > max_order_id:
                     raise overflowErr(f"您的 Best50 曲目数据存在问题（序号错误：{order_id}）")
                 
@@ -663,7 +666,12 @@ if not video_config or 'main' not in video_config:
                         st.toast("视频配置生成失败，请检查步骤 1-3 是否正常完成！", icon="❌")
                         st.error(f"详细错误信息（请将这部分内容拷贝或截图发给开发者）：{traceback.format_exc()}", icon="❗")
 
-if video_config:
+if video_config and 'main' in video_config:
+    clamp_current_index(st.session_state, len(video_config['main']))
+    if not video_config['main']:
+        st.info("当前存档没有可编辑的视频片段，请先添加 Best50 数据并重新生成配置。", icon="ℹ️")
+
+if video_config and video_config.get('main'):
     # 配置已存在时，生成前挂起的缺口确认框已无意义（说明配置经由其他路径生成好了）
     st.session_state.pop('vc_pending_scan', None)
     # 获取所有视频片段的ID
@@ -756,7 +764,7 @@ with st.container(border=False):
             
             with col2:
                 download_folder_path = os.path.abspath(video_download_path)
-                if video_config is not None and st.button("打开谱面确认下载文件夹", key=f"open_folder_video_downloaded", icon="🎥",
+                if video_config and video_config.get('main') and st.button("打开谱面确认下载文件夹", key=f"open_folder_video_downloaded", icon="🎥",
                             help=f"""
                             {download_folder_path}
                             - 将谱面确认以 [ID]-[难度] 命名，拷贝至此目录，例如 `{video_config['main'][0]['id']}-{REVERSE_LEVEL_LABELS.get(video_config['main'][0]['level_index'])}.mp4`

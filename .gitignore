@@ -190,7 +190,26 @@ cloudflare/
 
 # debug and test resources
 logs/
-tests/
+tests/*
+!tests/support.py
+!tests/test_render_freshness.py
+!tests/test_paths_io.py
+!tests/test_archive_runtime_regressions.py
+!tests/test_archive_ui_regressions.py
+!tests/test_auth_download_regressions.py
+!tests/test_render_audit_regressions.py
+!tests/test_quad_backend_chain.py
+!tests/test_quad_remaining_edges.py
+!tests/test_quad_frame_reuse.py
+!tests/test_final_video_cache.py
+!tests/test_island_cache.py
+!tests/test_island_cache_gc.py
+!tests/test_island_timeline.py
+!tests/test_media_probe.py
+!tests/test_encoder_presets.py
+!tests/test_decode_threads.py
+!tests/test_quad_live_acceptance.py
+!tests/README.md
 ffmpeg.exe
 ffprobe.exe
 start.bat

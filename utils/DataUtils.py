@@ -141,7 +141,7 @@ def _process_b50_data(raw_data, source_type: str, b50_raw_file, b50_data_file, b
     if len(b50_data) == 0:
         print("错误：无法提取到任何有效数据")
         save_config(b50_raw_file, raw_data)
-        return []
+        raise ValueError("未提取到任何有效成绩数据；已保留原始响应供排查，请检查成绩来源或筛选条件")
 
     # 4. 缓存原始数据
     save_config(b50_raw_file, raw_data)
@@ -403,11 +403,7 @@ def merge_b50_data(new_b50_data, old_b50_data):
     Returns:
         tuple: (合并后的b30数据列表, 更新计数)
     """
-    # 检查数据长度是否一致
-    if len(new_b50_data) != len(old_b50_data):
-        print(f"Warning: 新旧 b50 数据长度不一致，将使用新数据替换旧数据。")
-        return new_b50_data, 0
-    
+    # 按曲目身份合并；增删记录只影响对应曲目，不丢弃其他已选视频。
     # 创建旧数据的复合键映射表
     old_song_map = {
         (song['id'], song['level_index']): song 

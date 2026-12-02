@@ -7,9 +7,13 @@ import sys
 # （实测：下载期间进程被 chdir 到 videos/downloads 时，后台曲库线程就在那里建出 music_datasets/）。
 # 锚在这里而不是把每个路径改成绝对，是为了让 video_configs.json 里存的相对路径格式不变。
 # 每轮 rerun 都会重新执行 st_app.py，所以这条也自愈被别的代码改走的 cwd。
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+try:
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+except (OSError, NameError) as exc:
+    print(f"[Startup] 无法切换工作目录到应用根，继续使用当前目录: {exc}")
 
 from utils import DataUtils as DU
+from utils.PathUtils import bind_archive_state
 
 
 # 控制台默认代码页不是 UTF-8 时（手工 `streamlit run st_app.py`，未走 start.bat 的
@@ -46,6 +50,8 @@ if 'save_id' not in st.session_state:
     st.session_state.save_id = None
 if 'username' not in st.session_state:
     st.session_state.username = None
+
+bind_archive_state(st.session_state, st.session_state.username, st.session_state.save_id)
 
 # ========== 检查存档状态 ==========
 

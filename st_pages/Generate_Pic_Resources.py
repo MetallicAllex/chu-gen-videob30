@@ -204,6 +204,7 @@ if "save_id" in st.session_state:
 
 username = st.session_state.get("username", None)
 save_id = st.session_state.get("save_id", None)
+bind_archive_state(st.session_state, username, save_id)
 # 声明成 dict 而不是 None：这是模块级变量，函数与 @st.fragment 里读到的是它的
 # **声明类型**，判空守卫的窄化带不进那些作用域——保持 None 的话每处
 # current_paths['x'] 都要再摊一条"None 不可下标"（实测 7 页 37 条）。
@@ -311,7 +312,7 @@ with st.container(border=True):
                 if st.button("使用此存档", help="（只需要点击一次！）", width='stretch', icon="▶️"):
                     if selected_save_id:
                         st.session_state.save_id = selected_save_id
-                        st.session_state.viewing_data_loaded = False
+                        bind_archive_state(st.session_state, username, selected_save_id)
                         st.rerun()
                     else:
                         st.error("无效的存档路径！", icon="❌")
@@ -372,9 +373,11 @@ with st.container(border=True):
         if st.session_state.viewing_data_loaded:
             try:
                 # 加载数据
-                if 'viewing_b50_data' not in st.session_state:
+                if ('viewing_b50_data' not in st.session_state or
+                        st.session_state.get('viewing_b50_data_owner') != (username, save_id)):
                     st.session_state.viewing_b50_data = load_config_with_types(current_paths['data_file'])
                     st.session_state.processed_data = st.session_state.viewing_b50_data.copy()
+                    st.session_state.viewing_b50_data_owner = (username, save_id)
                 
                 b50_data = st.session_state.viewing_b50_data
                 
@@ -463,7 +466,7 @@ with st.container(border=True):
     ### Version Selector Section - Start ###
         with st.container(border=True):
             st.subheader("🎯 选择定数版本")
-            st.caption("选择基准与对比版本：至少选一个对比版本后，默认模板右下「定数变动」区会按所选版本数等宽分栏渲染；仅选基准时保持当前/下版本两栏。")
+            st.caption("选择基准与对比版本：至少选一个对比版本后，默认模板右下「定数变动」区会按所选版本数等宽分栏渲染；仅选基准时按同样式画「国服/日服」两栏。")
 
             # 扫描数据中各版本覆盖情况。必须与真正渲染时的解析同一口径：
             # CN 按 id、日服/国际服按曲名，不能这里按曲名、下面按 id 各算一套。

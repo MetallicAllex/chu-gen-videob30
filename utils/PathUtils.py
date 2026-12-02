@@ -1,8 +1,8 @@
 import re
 import streamlit as st
-from datetime import datetime
+from datetime import datetime, timedelta
 from moviepy import VideoFileClip
-import os, json, yaml, subprocess, platform, threading, time
+import os, json, yaml, subprocess, platform, threading, time, tempfile
 
 # 应用根 = 本文件所在 utils/ 的上一级，按 __file__ 定位而不是按当前工作目录。
 # 随包分发时用户未必从应用根启动（快捷方式"起始于"填错、从别处 streamlit run），那时按
@@ -54,16 +54,100 @@ def write_error_log(category, filename, content):
             f.write("\n")
     return log_path
 
+def validate_username(username):
+    """用户名同时是目录名；保留合法显示字符，拒绝路径和 Windows 非法文件名。"""
+    if not isinstance(username, str) or not username.strip():
+        raise ValueError("用户名不能为空。")
+    if (username in (".", "..") or username != username.rstrip(" .") or
+            any(char in '/\\:*?"<>|' or ord(char) < 32 for char in username)):
+        raise ValueError("用户名不能是路径，不能含 /、\\、: 等文件名非法字符或以空格、点结尾。")
+    if username.split(".", 1)[0].upper() in {
+            "CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10))}:
+        raise ValueError("此用户名是系统保留的文件名，请换一个名称。")
+    return username
+
+
+def _canonical_data_path(path):
+    resolved = os.path.realpath(os.path.abspath(path))
+    if os.name == 'nt':
+        # Windows 在目录正被创建时 realpath 可能保留扩展前缀，先统一再比较盘符。
+        if resolved.startswith('\\\\?\\UNC\\'):
+            resolved = '\\\\' + resolved[8:]
+        elif resolved.startswith('\\\\?\\'):
+            resolved = resolved[4:]
+    return os.path.normcase(resolved)
+
+
 def get_user_base_dir(username):
-    """Get base directory for user data"""
-    return os.path.join("b30_datas", username)
+    """返回数据根内的用户目录，连已有符号链接也不能绕过根目录约束。"""
+    username = validate_username(username)
+    base_dir = os.path.join("b30_datas", username)
+    root = _canonical_data_path("b30_datas")
+    if os.path.commonpath((root, _canonical_data_path(base_dir))) != root:
+        raise ValueError("用户目录必须位于 b30_datas 内。")
+    return base_dir
+
 
 def get_user_version_dir(username, timestamp=None):
     """Get versioned directory for user data"""
-    # 如果没有指定时间戳，则使用当前时间，返回新的时间戳组成的文件夹路径
     if timestamp is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if not is_save_id(timestamp):
+        raise ValueError("存档号必须是 YYYYmmdd_HHMMSS 格式。")
     return os.path.join(get_user_base_dir(username), timestamp)
+
+
+def create_new_save(username):
+    """原子占用一个新存档目录；同秒碰撞顺延一秒，绝不复用已有目录。"""
+    os.makedirs(get_user_base_dir(username), exist_ok=True)
+    stamp = datetime.now().replace(microsecond=0)
+    while True:
+        save_id = stamp.strftime("%Y%m%d_%H%M%S")
+        paths = get_data_paths(username, save_id)
+        try:
+            os.mkdir(os.path.dirname(paths['data_file']))
+        except FileExistsError:
+            stamp += timedelta(seconds=1)
+            continue
+        return save_id, paths
+
+
+def bind_archive_state(state, username, save_id):
+    """将会话缓存绑定到存档身份；从任何入口切档都要丢弃旧数据和编辑控件值。"""
+    owner = (username, save_id)
+    if state.get("archive_state_owner") == owner:
+        return False
+    keys = {
+        'editing_b50_data', 'editing_b50_data_owner', 'viewing_b50_data',
+        'viewing_b50_data_owner', 'processed_data', 'data_editor',
+        'sortable_items', 'sort_signature', 'sort_method', 'sort_field',
+        'sort_direction', 'group_prefix', 'selected_song_idx',
+        'edit_song_select', 'delete_song_select', 'record_selector',
+        'vc_missing_report', 'vc_pending_scan', 'intro_items', 'ending_items',
+        'version_ref', 'version_cmp1', 'version_cmp2', 'version_merge_equal',
+        'version_badge_delta', 'force_regen_b30_images',
+    }
+    prefixes = ('csv_', 'qal_', 'e_li_', 'e_sc_', 'e_lv_', 'e_clip_',
+                'e_combo_', 'e_chain_', 'add_song_', 'text_', 'start_min_',
+                'start_sec_', 'end_min_', 'end_sec_', 'video_selector_',
+                'intro_', 'ending_')
+    for key in list(state):
+        if key in keys or (isinstance(key, str) and key.startswith(prefixes)):
+            state.pop(key, None)
+    state['editing_data_loaded'] = False
+    state['editing_enabled'] = False
+    state['viewing_data_loaded'] = False
+    state['current_index'] = 0
+    state['archive_state_owner'] = owner
+    return True
+
+
+def clamp_current_index(state, item_count):
+    """把共享片段下标写回有效范围；空列表保留 0，由页面跳过编辑器。"""
+    index = max(0, min(state.get('current_index', 0), max(0, item_count - 1)))
+    state['current_index'] = index
+    return index
 
 def get_data_paths(username, timestamp=None):
     """Get all data file paths for a specific version"""
@@ -89,7 +173,7 @@ SAVE_ID_PATTERN = re.compile(r"^\d{8}_\d{6}$")
 
 def is_save_id(name):
     """存档目录名的形状（YYYYmmdd_HHMMSS）。用户手动放进 b30_datas 里的杂项目录不是存档。"""
-    return bool(SAVE_ID_PATTERN.match(name))
+    return isinstance(name, str) and bool(SAVE_ID_PATTERN.fullmatch(name))
 
 
 def is_artifact_valid(path):
@@ -164,11 +248,14 @@ def save_config(config_file, config_data):
 
     Windows 上 os.replace 会被"目标正被另一个句柄读着"挡下（WinError 5），而读者只持有
     文件毫秒级，所以退让着重试几次。始终失败时让异常抛出去 —— 此时目标里是完整的上一份，
-    宁可不更新这次，也不能原地写坏。临时名带线程 id，同进程两个写者不互相覆盖。
+    宁可不更新这次，也不能原地写坏。临时名由 mkstemp 随机生成，同进程两个写者不互相覆盖。
     """
-    tmp_file = f"{config_file}.{os.getpid()}.{threading.get_ident()}.tmp"
+    # 临时文件必须与目标同目录（os.replace 不能跨卷），但名字保持短，
+    # 避免在深层存档路径上再拼 pid/线程 id 后超过 Windows 路径长度限制。
+    directory = os.path.dirname(os.path.abspath(config_file))
+    fd, tmp_file = tempfile.mkstemp(prefix='.config-', suffix='.tmp', dir=directory)
     try:
-        with open(tmp_file, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(config_data, f, ensure_ascii=False, indent=4)
         for attempt in range(20):
             try:
@@ -205,9 +292,10 @@ def write_global_config(config) -> None:
     """写回全局配置。失败必须让调用方知道：旧实现只 print 后返回 None，
     页 6 紧接着就 toast「配置已保存！」，磁盘没写进去也报成功。
     """
-    tmp_file = f"{GLOBAL_CONFIG_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
+    directory = os.path.dirname(os.path.abspath(GLOBAL_CONFIG_PATH))
+    fd, tmp_file = tempfile.mkstemp(prefix='.global-', suffix='.tmp', dir=directory)
     try:
-        with open(tmp_file, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             yaml.dump(config, f)
         for attempt in range(20):
             try:
@@ -238,13 +326,13 @@ def open_file_explorer(path):
     try:
         # Windows
         if platform.system() == "Windows":
-            subprocess.run(['explorer', path], check=True)
+            subprocess.run(['explorer', path], check=True, timeout=10)
         # macOS
         elif platform.system() == "Darwin":
-            subprocess.run(['open', path], check=True)
+            subprocess.run(['open', path], check=True, timeout=10)
         # Linux
         elif platform.system() == "Linux":
-            subprocess.run(['xdg-open', path], check=True)
+            subprocess.run(['xdg-open', path], check=True, timeout=10)
         return True
     except Exception as e:
         return False

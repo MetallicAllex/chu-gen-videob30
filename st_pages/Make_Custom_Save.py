@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 from datetime import datetime
 from utils.PageUtils import calculate_rating
-from utils.PathUtils import get_data_paths, get_user_versions, load_config
+from utils.PathUtils import get_data_paths, get_user_versions, load_config, bind_archive_state
 from utils.DataUtils import load_config_with_types, save_song_data, _load_optional_json
 from utils.Variables import REVERSE_LEVEL_LABELS, CHUNI_COMBO_TYPES, CHUNI_CHAIN_TYPES, music_info_path, jp_music_info_path, intl_music_info_path
 from utils.CsvImport import (ALIASES as CSV_ALIASES, FIELD_LABELS as CSV_FIELD_LABELS,
@@ -125,6 +125,7 @@ st.markdown("""
 ### Savefile Management - Start ###
 username = st.session_state.get("username", None)
 save_id = st.session_state.get("save_id", None)
+bind_archive_state(st.session_state, username, save_id)
 # 声明成 dict 而不是 None：这是模块级变量，函数与 @st.fragment 里读到的是它的
 # **声明类型**，判空守卫的窄化带不进那些作用域——保持 None 的话每处
 # current_paths['x'] 都要再摊一条"None 不可下标"（实测 7 页 37 条）。
@@ -175,13 +176,7 @@ with st.container(border=True):
                 if st.button("使用此存档", help="（只需要点击一次！）", width='stretch', icon="▶️"):
                     if selected_save_id:
                         st.session_state.save_id = selected_save_id
-                        st.session_state.viewing_data_loaded = False
-                        st.session_state.editing_data_loaded = False
-                        # 换存档要连已加载的数据一起丢：只置 editing_data_loaded=False 的话，
-                        # 下次「加载数据」会因为 editing_b50_data 还在而直接沿用上一份存档的成绩
-                        for stale_key in ('editing_b50_data', 'processed_data', 'viewing_b50_data',
-                                          'data_editor', 'sortable_items', 'sort_signature'):
-                            st.session_state.pop(stale_key, None)
+                        bind_archive_state(st.session_state, username, selected_save_id)
                         st.rerun()
                     else:
                         st.error("无效的存档路径！", icon="❌")
@@ -260,8 +255,11 @@ with st.container(border=True):
         if st.session_state.editing_data_loaded:
             try:
                 # 加载数据
-                if 'editing_b50_data' not in st.session_state:
+                if ('editing_b50_data' not in st.session_state or
+                        st.session_state.get('editing_b50_data_owner') != (username, save_id)):
                     st.session_state.editing_b50_data = load_config_with_types(current_paths['data_file'])
+                    st.session_state.editing_b50_data_owner = (username, save_id)
+                    st.session_state.pop('data_editor', None)
                 
                 b50_data = st.session_state.editing_b50_data
 
@@ -284,9 +282,10 @@ with st.container(border=True):
                                        "每个字段只能对应一列；拿不准的表头只给候选，请手动确认。")
                             options = [None, *CSV_ALIASES]
                             for index, header in enumerate(table.headers):
+                                current_mapping = mapping.get(index)
                                 mapping[index] = st.selectbox(
                                     f"第 {index + 1} 列：{header or '空表头'}", options,
-                                    index=options.index(mapping[index]),
+                                    index=options.index(current_mapping) if current_mapping in options else 0,
                                     format_func=lambda field: "忽略此列" if field is None
                                     else f"{CSV_FIELD_LABELS[field]} ({field})",
                                     key=f"csv_map_{index}_{header}",
@@ -604,12 +603,19 @@ with st.container(border=True):
                             if st.button("安装依赖", key="install_sortables"):
                                 import subprocess
                                 import sys
-                                result = subprocess.run([sys.executable, "-m", "pip", "install", "streamlit-sortables"])
-                                if result.returncode == 0:
-                                    st.success("安装成功！请刷新页面")
-                                    st.rerun()
+                                try:
+                                    result = subprocess.run(
+                                        [sys.executable, "-m", "pip", "install", "streamlit-sortables"],
+                                        capture_output=True, text=True, timeout=300)
+                                except subprocess.TimeoutExpired:
+                                    st.error("依赖安装超时，请手动运行 pip install streamlit-sortables")
                                 else:
-                                    st.error("安装失败，请手动安装")
+                                    if result.returncode == 0:
+                                        st.success("安装成功！请刷新页面")
+                                        st.rerun()
+                                    else:
+                                        detail = (result.stderr or result.stdout or '').strip()[-500:]
+                                        st.error(f"安装失败，请手动安装：{detail}")
                     
                     # 在拖拽模式下显示提示信息
                     st.info("""

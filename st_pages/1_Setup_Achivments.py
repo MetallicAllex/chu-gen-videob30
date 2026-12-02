@@ -166,10 +166,7 @@ def oauth_auth_dialog(server, name, auth_url, started_at, icon=None):
 
 
 def check_username(input_username):
-    # 用户名要作为本地存档目录名，含非法字符时转义
-    if any(char in input_username for char in ['/', '\\', ':', '*', '?', '"', '<', '>', '|']):
-        return escape_markdown_text(input_username)
-    return input_username
+    return validate_username(input_username)
     
 # ========== 新增：自动加载用户配置 ==========
 def load_user_info_from_file(username):
@@ -221,9 +218,17 @@ with st.container(border=True):
             st.error("用户名不能为空！", icon="❌")
             st.session_state.config_saved = False
         else:  
-            # 输入的 username 作为文件夹路径，需要去除非法字符
-            username = check_username(input_username)
-            root_save_dir = get_user_base_dir(username)
+            try:
+                username = check_username(input_username)
+                root_save_dir = get_user_base_dir(username)
+            except ValueError as exc:
+                st.error(str(exc), icon="❌")
+                st.stop()
+            if username != st.session_state.get('username'):
+                st.session_state.save_id = None
+                st.session_state.data_updated_step1 = False
+                save_id = None
+                bind_archive_state(st.session_state, username, None)
             if not os.path.exists(root_save_dir):
                 os.makedirs(root_save_dir, exist_ok=True)
             
@@ -636,6 +641,7 @@ def update_b50(update_function, local_username, save_paths, query_param):
             return b50_data
         else:
             st.error(f"获取 {safe_name} 的游戏数据失败: {b50_data['error']}", icon="❌")
+            _discard_save_dir(save_paths)
             time.sleep(5)
             st.rerun()
 
@@ -643,7 +649,6 @@ def update_b50(update_function, local_username, save_paths, query_param):
         # 条件太严不是程序故障，弹 traceback 只会让人以为生成器坏了
         st.session_state.data_updated_step1 = False
         _discard_save_dir(save_paths)
-        st.session_state.pop("save_id", None)  # 目录已经回收，别留一个指向空气的存档号
         st.error(f"没有成绩满足这些条件：{e}\n\n"
                  f"- 可以先「拉取候选池」看看实际有哪些成绩，再放宽条件\n"
                  f"- 提示「因缺信息被排除」的条目，通常是曲库落后于线上，等曲库自动补齐（或到首页强制更新一次）即可",
@@ -665,20 +670,12 @@ def update_b50(update_function, local_username, save_paths, query_param):
 
 def fetch_and_create_save(username, data_params):
     """创建新存档并从已授权的查分器获取数据（身份取自 OAuth 令牌，无需用户名 / 好友码）"""
-    # 存档号只精确到秒。同一秒内点两次会算出同一个目录，而第二次失败时的清理会把整个目录
-    # 回收掉 —— 连带删掉第一次刚建好的存档。先等到一个没人占用的存档号再往下走。
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    while os.path.exists(get_user_version_dir(username, timestamp)):
-        time.sleep(1)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    current_paths = get_data_paths(username, timestamp=timestamp)
-    save_dir = os.path.dirname(current_paths['data_file'])
-    save_id = os.path.basename(save_dir)
-    if save_id:
-        os.makedirs(save_dir, exist_ok=True)
+    save_id, current_paths = create_new_save(username)
+    with st.spinner("正在获取数据。"):
+        data = update_b50(update_b50_data, username, current_paths, data_params)
+    if data is not None:
         st.session_state.save_id = save_id
-        with st.spinner("正在获取数据。"):
-            update_b50(update_b50_data, username, current_paths, data_params)
+        bind_archive_state(st.session_state, username, save_id)
 
 
 @st.dialog("删除存档？", width="medium")
@@ -739,6 +736,7 @@ if st.session_state.get('config_saved', False):
                 if st.button("加载此存档", icon="▶️", width='stretch'):
                     if selected_save_id:
                         st.session_state.save_id = selected_save_id
+                        bind_archive_state(st.session_state, username, selected_save_id)
                         if load_user_info(username):
                             st.toast("已加载您的存档。", icon="✅")
                         else:
@@ -1001,16 +999,11 @@ if st.session_state.get('config_saved', False):
                         st.error("您选择了解析 新曲目 数据，但文件中没有 新曲目 数据", icon="❌")
                         st.stop()
                     
-                    # 准备存档路径
-                    current_paths = get_data_paths(username, timestamp=None)
-                    save_dir = os.path.dirname(current_paths['data_file'])
-                    save_id = os.path.basename(save_dir)
-                    
                     with intr_act_col2:
                         if st.button("解析并创建存档", use_container_width=True, icon="🔄", disabled=not metadata_status):
+                            current_paths = None
                             try:
-                                os.makedirs(save_dir, exist_ok=True)
-                                st.session_state.save_id = save_id
+                                save_id, current_paths = create_new_save(username)
                                 
                                 with st.spinner("正在解析数据..."):
                                     # 根据数据类型决定传哪些键值
@@ -1031,21 +1024,18 @@ if st.session_state.get('config_saved', False):
                                 
                                 # 成功
                                 st.toast(f"成功解析 {len(processed_data)} 首曲目", icon="✅")
+                                st.session_state.save_id = save_id
+                                bind_archive_state(st.session_state, username, save_id)
                                 st.session_state.data_updated_step1 = True
                                 st.session_state.config_saved = True
                                 
                             except Exception as e:
-                                # 失败时清理
-                                if os.path.exists(save_dir):
-                                    import shutil
-                                    shutil.rmtree(save_dir)
+                                if current_paths is not None:
+                                    _discard_save_dir(current_paths)
                                 
                                 st.toast(f"❌ 解析失败: {str(e)}", icon="❌")
                                 with st.expander("错误详情"):
                                     st.code(traceback.format_exc())
-                                
-                                if 'save_id' in st.session_state:
-                                    del st.session_state.save_id
                                     
                 except json.JSONDecodeError:
                     st.error("文件格式错误，请上传有效的 JSON 文件", icon="❌")
@@ -1060,10 +1050,6 @@ if st.session_state.get('config_saved', False):
         with col2:
             if st.button("新建空白存档", key="int_create_new_save", icon="📄", width='stretch', disabled=not metadata_status,
                          help="您的包体（目前）未拥有谱面数据，请回到首页下载！" if not metadata_status else "如果您目前没有可用于生成存档的数据，可生成空白存档（作为占位）"):
-                current_paths = get_data_paths(username, timestamp=None)
-                save_dir = os.path.dirname(current_paths['data_file'])
-                save_id = os.path.basename(save_dir)
-                os.makedirs(save_dir, exist_ok=True)
                 new_data = {
                     "clip_id": "Best_1",
                     "id": 1,
@@ -1081,13 +1067,22 @@ if st.session_state.get('config_saved', False):
                     "full_chain": None,
                     "play_count": 0
                 }
-                # 非原子写 + 手搓方括号：崩溃或断电就留下一个空壳存档，且格式与别的写入者不一致
-                save_config(f'{save_dir}/b30_config.json', [new_data])
-                st.session_state.save_id = save_id
-                st.session_state.data_updated_step1 = True
-                st.session_state.config_saved = True
-                st.success(f"已新建空白存档！用户名：{username}，存档时间：{save_id}", icon="✅")
-                st.rerun()
+                current_paths = None
+                try:
+                    save_id, current_paths = create_new_save(username)
+                    save_dir = os.path.dirname(current_paths['data_file'])
+                    save_config(f'{save_dir}/b30_config.json', [new_data])
+                except Exception as exc:
+                    if current_paths is not None:
+                        _discard_save_dir(current_paths)
+                    st.error(f"新建空白存档失败：{exc}", icon="❌")
+                else:
+                    st.session_state.save_id = save_id
+                    bind_archive_state(st.session_state, username, save_id)
+                    st.session_state.data_updated_step1 = True
+                    st.session_state.config_saved = True
+                    st.success(f"已新建空白存档！用户名：{username}，存档时间：{save_id}", icon="✅")
+                    st.rerun()
         
     if st.session_state.get('data_updated_step1', False):
         st.divider()
