@@ -14,6 +14,8 @@ render_full_video_safe(...)。
 """
 
 import os
+import shutil
+import tempfile
 import queue as _queue
 import threading
 import time
@@ -57,7 +59,9 @@ def _normalize_video_audio(input_path: str, output_path: str):
     input_path = os.path.abspath(input_path)
     output_path = os.path.abspath(output_path)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    temp_output = f"{output_path}.rendering-{uuid.uuid4().hex}.tmp.mp4"
+    fd, temp_output = tempfile.mkstemp(prefix='.normalize-', suffix='.tmp.mp4',
+                                       dir=os.path.dirname(output_path))
+    os.close(fd)
 
     def _valid(path: str) -> bool:
         try:
@@ -87,6 +91,12 @@ def _normalize_video_audio(input_path: str, output_path: str):
         if not _valid(output_path):
             raise RuntimeError(f"原子替换后成片不存在或为空：{output_path}")
         print(f"[SafeRender] 音频均衡化完成: {output_path}")
+        try:
+            if os.path.exists(input_path) and input_path != output_path:
+                os.remove(input_path)
+        except OSError as e:
+            print(f"[SafeRender] Warning: 清理中间文件失败（不影响成片）: {e}")
+        return True
     except RenderCancelled:
         raise
     except Exception as e:
@@ -103,7 +113,7 @@ def _normalize_video_audio(input_path: str, output_path: str):
         if not _valid(output_path):
             raise RuntimeError(f"直接落盘后成片不存在或为空：{output_path}") from e
         print(f"[SafeRender] 已跳过音频均衡，直接使用拼接结果: {output_path}")
-        return
+        return False
     finally:
         try:
             if os.path.exists(temp_output):
@@ -111,12 +121,53 @@ def _normalize_video_audio(input_path: str, output_path: str):
         except OSError as e:
             print(f"[SafeRender] Warning: 清理音频临时文件失败（不影响成片）: {e}")
 
-    # 均衡成功后清理中间产物；失败不影响成片
+
+def _assemble_final(video_output_path, username, trans_param, codec, bitrate,
+                    video_fps, force_render, preset=None):
+    from .FinalCache import assemble_cached
+    from .IslandConcat import combine_full_video_xfade_islands
+
+    enabled = (trans_param or {}).get('enabled', True)
+    settings = {
+        'trans_time': trans_param.get('duration', 1.0) if (trans_param and enabled) else 0,
+        'transition_name': ((trans_param or {}).get('name')
+                            or (trans_param or {}).get('transition') or 'fade'),
+        'codec': codec, 'bitrate': bitrate, 'video_fps': video_fps,
+    }
+
+    from utils.Variables import normalize_encoder_preset
+    preset = normalize_encoder_preset(codec, preset)
+    if preset is not None:
+        settings['preset'] = preset
+
+    work_dir = None
+
+    def build():
+        nonlocal work_dir
+        RENDER_STATUS.phase = '转场拼接'
+        os.makedirs(TEMP_GENERATED_DIR, exist_ok=True)
+        work_dir = tempfile.mkdtemp(prefix='concat-', dir=TEMP_GENERATED_DIR)
+        return combine_full_video_xfade_islands(
+            video_output_path, **settings, force_render=force_render, work_dir=work_dir)
+
+    def normalize(source, destination):
+        RENDER_STATUS.phase = '音频处理'
+        return _normalize_video_audio(source, destination)
+
+    RENDER_STATUS.phase = '检查成片缓存'
     try:
-        if os.path.exists(input_path) and input_path != output_path:
-            os.remove(input_path)
-    except OSError as e:
-        print(f"[SafeRender] Warning: 清理中间文件失败（不影响成片）: {e}")
+        path, reused = assemble_cached(
+            video_output_path, _final_video_path(video_output_path, username),
+            settings, build, normalize, force=force_render)
+    finally:
+        if work_dir is not None and os.path.isdir(work_dir):
+            try:
+                shutil.rmtree(work_dir)
+            except OSError as exc:
+                print(f'[SafeRender] 清理拼接目录失败：{type(exc).__name__}: {exc}｜目录：{work_dir}')
+    RENDER_STATUS.note = f'{"复用已验证成片" if reused else "成片"}：{path}'
+    print(f'[SafeRender] {RENDER_STATUS.note}')
+    return path
 
 
 # 进程级渲染互斥：同一应用同时只允许一个渲染任务。防止双页签/刷新重入时
@@ -293,35 +344,8 @@ def _ensure_render_worker():
                         if _res.get('info'):
                             RENDER_STATUS.error = str(_res['info'])
                 finally:
-                    # 收尾顺序：先清理临时目录，**再**在提交锁内复位状态。
-                    # 旧写法先无条件把 running 置 False、再慢慢 rmtree：页面恰好在这段
-                    # 窗口里提交新任务时，新任务刚写进 temp_generated 的文件会被上一轮
-                    # 的清理删掉。清理完再开闸，并且只在"当前任务仍是本任务"时复位，
-                    # 避免迟到的收尾把新任务的 running/job 抹掉。
-                    # 回退到 SegmentUtils 时会用到 temp_generated，清理其中的临时产物；
-                    # 但若产物目录本身就在 temp_generated 之内（测试/特殊配置），跳过——
-                    # 不能把刚渲染完的片段连带删掉
-                    try:
-                        # 按 __file__ 锚定，不在工作线程里按 cwd 算：这一步是 rmtree，
-                        # cwd 被带偏就会删错目录。
-                        _tg = TEMP_GENERATED_DIR
-                        _vo = os.path.abspath(job.get('video_output_path', '') or '')
-                        if not (_vo and (_vo == _tg or _vo.startswith(_tg + os.sep))):
-                            import shutil
-                            # 刻意不用 ignore_errors=True：ffmpeg 还握着句柄时它会把失败
-                            # 抹平成"清掉了"，audio_unify 的旧副本留下次渲染去撞，而控制台
-                            # 一声不响——正是页 6 那版 cleanup_after_render 已修过的静默事实。
-                            try:
-                                # 目录本来就不存在是正常情况（这批渲染没产生临时产物），
-                                # 不该报"清理失败"——只报真的清不掉。
-                                if os.path.isdir(_tg):
-                                    shutil.rmtree(_tg)
-                            except Exception as e:
-                                print(f"[SafeRender] 清理临时渲染目录失败（不阻断收尾）："
-                                      f"{type(e).__name__}: {e}｜目录：{_tg}")
-                            os.makedirs(_tg, exist_ok=True)
-                    except Exception as e:
-                        print(f"[SafeRender] 收尾清理没执行（不阻断）：{type(e).__name__}: {e}")
+                    # 拼接目录由 _assemble_final 在消费完成后清理，不能删除共享根目录。
+                    # 只在当前任务仍是本任务时复位，避免迟到的收尾抹掉新任务状态。
                     with _submit_lock:
                         if RENDER_STATUS.job is job.get('_render_job'):
                             RENDER_STATUS.running = False
@@ -466,26 +490,12 @@ def _render_classic(video_configs, video_output_path, trans_param, encoder_param
             more = f" 等 {len(failed)} 段" if len(failed) > 12 else ""
             raise RuntimeError(f"有 {len(failed)} 段没有产出文件，不拼接成片：{detail}{more}")
         if not clips_only:
-            RENDER_STATUS.phase = "拼接成片"
-            trans_enabled = trans_param.get('enabled', True) if trans_param else True
-            trans_time = trans_param.get('duration', 1.0) if (trans_param and trans_enabled) else 0
-            out = combine_full_video_xfade_islands(
-                video_output_path,
-                trans_time=trans_time,
-                codec=encoder_param.get('codec'),
-                bitrate=f"{encoder_param.get('bitrate', 5000)}k",
-                video_fps=int(encoder_param.get('fps') or 60),
-                transition_name=(trans_param or {}).get('name') or (trans_param or {}).get('transition') or 'fade',
-            )
-            final_path = _final_video_path(video_output_path, username)
-            _normalize_video_audio(out, final_path)
-            final_path = _require_final_video(video_output_path, username)
-            RENDER_STATUS.note = (
-                f"成片：{final_path}" if RENDER_STATUS.total_clips else
-                "未渲染任何片段：参数与素材都没变，全部片段按渲染指纹跳过；"
-                "需要重渲请勾选「覆盖已存在的视频」。"
-                + ("" if clips_only else f"（成片沿用上一次的结果：{final_path}）")
-            )
+            RENDER_STATUS.phase = "检查成片缓存"
+            _assemble_final(
+                video_output_path, username, trans_param, encoder_param.get('codec'),
+                f"{encoder_param.get('bitrate', 5000)}k",
+                int(encoder_param.get('fps') or 60), force_render, encoder_param.get('preset'))
+
         RENDER_STATUS.phase = "完成"
         print(f"[SafeRender] 经典路径渲染完成（backend=segmentutils, 线程内）")
         return {"status": "success", "info": "经典路径渲染完成", "backend": "segmentutils"}
@@ -600,23 +610,15 @@ def _render_full_video_safe_impl(
 
             if not clips_only:
                 RENDER_STATUS.phase = "转场拼接"
-                trans_enabled = trans_param.get('enabled', True) if trans_param else True
-                trans_time = trans_param.get('duration', 1.0) if (trans_param and trans_enabled) else 0
                 bitrate = f"{encoder_param['bitrate']}k"
                 # 拼接沿用片段渲染**实际用的那一个**编码器（QuadRenderer 选定后已写回
                 # encoder_param['codec']），不再自己探一次：指纹记的、各段用的、成片
                 # 重编用的必须是同一个值。fps 同理，两边共用一个读数。
                 codec = encoder_param.get('codec') or detect_hw_encoder()[0]
                 video_fps = int(encoder_param.get('fps') or 60)
-                island_out = combine_full_video_xfade_islands(
-                    video_output_path, trans_time=trans_time, codec=codec,
-                    bitrate=bitrate, video_fps=video_fps,
-                    transition_name=(trans_param or {}).get('name') or (trans_param or {}).get('transition') or 'fade',
-                )
-                RENDER_STATUS.phase = "音频处理"
-                final_path = _final_video_path(video_output_path, username)
-                _normalize_video_audio(island_out, final_path)
-                final_path = _require_final_video(video_output_path, username)
+                final_path = _assemble_final(
+                    video_output_path, username, trans_param, codec,
+                    bitrate, video_fps, force_render, encoder_param.get('preset'))
                 print(f"[SafeRender] Quadrants 成片完成: {final_path}")
 
             RENDER_STATUS.phase = "完成"
@@ -722,23 +724,15 @@ def _render_full_video_safe_impl(
             raise RuntimeError(f"回退补渲有片段没产出文件：{detail}{more}")
         if not clips_only:
             RENDER_STATUS.phase = "转场拼接"
-            trans_enabled = trans_param.get('enabled', True) if trans_param else True
-            trans_time = trans_param.get('duration', 1.0) if (trans_param and trans_enabled) else 0
             bitrate = f"{encoder_param['bitrate']}k"
             # 回退补渲那几段的编码器由 render_all_video_clips 解析后写回
             # fb_encoder_param（中途退回软编重试时也会改成 libx264），拼接跟着它走；
             # 否则补渲段是软编、拼接却按探测结果重编，清单与实际产物又分家了。
             codec = fb_encoder_param.get('codec') or detect_hw_encoder()[0]
             video_fps = int(fb_encoder_param.get('fps') or encoder_param.get('fps') or 60)
-            island_out = combine_full_video_xfade_islands(
-                video_output_path, trans_time=trans_time, codec=codec,
-                bitrate=bitrate, video_fps=video_fps,
-                transition_name=(trans_param or {}).get('name') or (trans_param or {}).get('transition') or 'fade',
-            )
-            RENDER_STATUS.phase = "音频处理"
-            final_path = _final_video_path(video_output_path, username)
-            _normalize_video_audio(island_out, final_path)
-            final_path = _require_final_video(video_output_path, username)
+            final_path = _assemble_final(
+                video_output_path, username, trans_param, codec,
+                bitrate, video_fps, force_render, fb_encoder_param.get('preset'))
             print(f"[SafeRender] 回退成片完成: {final_path}")
         RENDER_STATUS.phase = "完成"
         RENDER_STATUS.backend = "segmentutils"
@@ -751,6 +745,11 @@ def _render_full_video_safe_impl(
         except Exception as e:
             print(f"[SafeRender] Warning: 回退渲染后重建 GPU 运行时失败（不影响本次成片）: {e}")
         return {"status": "success", "info": "已回退 CPU/SegmentUtils 合成", "backend": "segmentutils"}
+    except RenderCancelled as e:
+        RENDER_STATUS.phase = "已取消"
+        RENDER_STATUS.error = str(e)
+        RENDER_STATUS.cancel_requested = True
+        raise
     except Exception as e:
         RENDER_STATUS.phase = "失败"
         RENDER_STATUS.error = f"Quadrants 与 SegmentUtils 均失败: {e}"

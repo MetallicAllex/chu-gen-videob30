@@ -15,16 +15,30 @@ transition-island 改为**每次只处理相邻两片的转场窗口**：
 """
 
 import os
+import math
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Optional
+from functools import wraps
+
+from .MediaProbe import probe_media, video_duration, probe_session
+
+
+def _with_probe_session(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with probe_session():
+            return function(*args, **kwargs)
+    return wrapped
 
 from utils.DataUtils import sort_video_files
 from utils.PathUtils import TEMP_GENERATED_DIR
 from utils.Variables import (SOFTWARE_ENCODER, XFADE_TRANSITIONS,
-                             fallback_encoder_on_failure, is_hevc_codec)
+                             fallback_encoder_on_failure, is_hevc_codec,
+                             normalize_encoder_preset)
 
 from .RenderIO import (get_ffmpeg_binary, get_ffmpeg_encoder_args, get_active_render_job,
                        run_owned_complete, check_ffmpeg_version)
@@ -34,31 +48,55 @@ from .RenderIO import (get_ffmpeg_binary, get_ffmpeg_encoder_args, get_active_re
 # 基础辅助
 # ============================================================================
 
-# 渲染临时产物的统一归宿（ts_files.txt / final_output.mp4 / island 主体段等）。
-# 集中到 videos/temp_generated 下，避免散落在存档 videos 目录与仓库根目录；
-# 渲染 worker 的 finally 会清理整个 temp_generated。
+# 每次拼接在此根目录下创建独立工作目录，不清理其他调用的文件。
+# 默认调用返回的成片及其父目录归调用者所有，消费完成后由调用者删除。
 # 用 PathUtils 锚定到应用根，不在导入期按 os.getcwd() 冻结 —— 否则启动方式一变，
 # 这里算出的目录就和 worker 清理的目录不是同一个。
 TEMP_ROOT = TEMP_GENERATED_DIR
 
-def _get_video_duration(filepath: str) -> float:
-    """用 ffprobe 获取视频时长（秒）。文件被短暂占用（扫描/同步/预览）时退让重试，
-    仍失败返回 0.0（由调用方抛出明确的错误）。"""
-    cmd = [
-        get_ffmpeg_binary('ffprobe'), '-v', 'error',
-        '-show_entries', 'format=duration',
-        '-of', 'default=noprint_wrappers=1:nokey=1',
-        filepath
-    ]
-    for attempt in range(5):
-        result = subprocess.run(cmd, capture_output=True, text=True)
+
+def _with_concat_workspace(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if kwargs.get('work_dir') is not None:
+            return function(*args, **kwargs)
+        os.makedirs(TEMP_ROOT, exist_ok=True)
+        work_dir = tempfile.mkdtemp(prefix='concat-', dir=TEMP_ROOT)
+        kwargs['work_dir'] = work_dir
         try:
-            return float(result.stdout.strip())
-        except ValueError:
-            if attempt == 4:
-                print(f"[Warning] 读取视频时长失败（文件可能被其他程序占用）: {filepath}")
-                return 0.0
-            time.sleep(0.25 * (attempt + 1))
+            return function(*args, **kwargs)
+        except BaseException:
+            try:
+                shutil.rmtree(work_dir)
+            except OSError as exc:
+                print(f'[Island] 清理拼接目录失败：{type(exc).__name__}: {exc}｜目录：{work_dir}')
+            raise
+    return wrapped
+
+
+def _render_checkpoint() -> None:
+    job = get_active_render_job()
+    if job is not None:
+        job.check_cancelled()
+
+
+def _get_video_duration(filepath: str) -> float:
+    """用 ffprobe 获取视频时长；取消时立即退出重试。"""
+    # One structured probe supplies duration, streams and audio windows.
+
+    for attempt in range(5):
+        _render_checkpoint()
+        try:
+            duration = video_duration(probe_media(filepath))
+            if duration > 0:
+                return duration
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            _reraise_if_cancelled(exc)
+        if attempt == 4:
+            print(f"[Warning] 读取视频时长失败: {filepath}")
+            return 0.0
+        time.sleep(0.25 * (attempt + 1))
+        _render_checkpoint()
     # 签名标的是 -> float，缺这条兜底就是"某条路径返回 None"。当前 range(5) 的
     # 最后一轮必然 return，走不到这里；但调用方一律用 `duration <= 0` 判失败，
     # 真返回 None 时那是 TypeError 而不是"读不出时长"的可操作报错。
@@ -124,43 +162,47 @@ def _double_bitrate(bitrate: str) -> str:
     return f"{float(match.group(1)) * 2:g}{match.group(2) or ''}"
 
 
-def _get_libx264_encoder_args(bitrate: str = "5000k") -> list:
+def _get_libx264_encoder_args(bitrate: str = "5000k", preset=None) -> list:
     """软编兜底参数：目标码率跟随用户选择。
 
     旧写法写死 `-crf 18`，完全无视 bitrate：用户选 8 Mbps、硬件编码器失败后，
     回退出来的主体/转场段是另一档画质与体积，而指纹与进度条仍写着 8 Mbps。
     用 ABR + maxrate 让回退产物与目标码率同一个量级。
     """
-    return ['-c:v', 'libx264', '-preset', 'fast',
+    return ['-c:v', 'libx264', '-preset', normalize_encoder_preset('libx264', preset) or 'fast',
             '-b:v', bitrate, '-maxrate', bitrate,
             '-bufsize', _double_bitrate(bitrate)]
 
 
-def _get_encoder_args_with_fallback(codec: Optional[str], bitrate: str, force_software: bool = False) -> list:
-    if force_software or not codec or codec == 'libx264':
-        return _get_libx264_encoder_args(bitrate)
+def _get_encoder_args_with_fallback(codec: Optional[str], bitrate: str, force_software: bool = False, preset=None) -> list:
+    preset = normalize_encoder_preset(codec, preset)
+    if force_software:
+        return _get_libx264_encoder_args(bitrate, preset if codec == 'libx264' else None)
+    if not codec or codec == 'libx264':
+        return _get_libx264_encoder_args(bitrate, preset)
     try:
-        return get_ffmpeg_encoder_args(codec, bitrate)
+        return get_ffmpeg_encoder_args(codec, bitrate) if preset is None else get_ffmpeg_encoder_args(codec, bitrate, preset)
     except Exception:
         return _get_libx264_encoder_args(bitrate)
 
 
 def _run_ffmpeg_encode_with_fallback(cmd_prefix: list, output_path: str,
-                                     codec: Optional[str], bitrate: str, stage: str):
+                                     codec: Optional[str], bitrate: str, stage: str, preset=None):
     """先尝试本批选定的编码器；仅同族时才回退 libx264。
 
     H.265 失败不能退回 H.264：这些阶段产物最后按 `-c copy` concat，跨编码族
     直接接不起来（逐段都能播，拼完整支坏）。没有同族兜底就让这一阶段失败，
     由上层明确报错，而不是静默交出混合编码的成片。
     """
+    preset = normalize_encoder_preset(codec, preset)
     attempts = []
     if codec and codec != SOFTWARE_ENCODER:
-        attempts.append((codec, _get_encoder_args_with_fallback(codec, bitrate)))
+        attempts.append((codec, _get_encoder_args_with_fallback(codec, bitrate, preset=preset)))
         fallback = fallback_encoder_on_failure(codec)
         if fallback:
             attempts.append((fallback, _get_libx264_encoder_args(bitrate)))
     else:
-        attempts.append((SOFTWARE_ENCODER, _get_libx264_encoder_args(bitrate)))
+        attempts.append((SOFTWARE_ENCODER, _get_libx264_encoder_args(bitrate, preset)))
 
     last_error = None
     used_codecs = set()
@@ -196,31 +238,23 @@ def _run_ffmpeg_encode_with_fallback(cmd_prefix: list, output_path: str,
 
 def _has_audio_stream(filepath: str) -> bool:
     """Return whether an input contains an audio stream for island filters."""
-    result = subprocess.run(
-        [get_ffmpeg_binary('ffprobe'), '-v', 'error',
-         '-select_streams', 'a:0', '-show_entries', 'stream=index',
-         '-of', 'csv=p=0', filepath],
-        capture_output=True, text=True
-    )
-    return bool(result.stdout.strip())
+    return any(stream.get('codec_type') == 'audio'
+               for stream in probe_media(filepath)['streams'])
 
 
 def _audio_window_available(filepath: str, start: float, duration: float) -> bool:
     """Return whether an input has audio for the requested original-time window."""
-    result = subprocess.run(
-        [get_ffmpeg_binary('ffprobe'), '-v', 'error',
-         '-select_streams', 'a:0', '-show_entries', 'stream=duration',
-         '-of', 'default=noprint_wrappers=1:nokey=1', filepath],
-        capture_output=True, text=True
-    )
+    streams = [stream for stream in probe_media(filepath)['streams']
+               if stream.get('codec_type') == 'audio']
     values = []
-    for line in result.stdout.splitlines():
+    for stream in streams[:1]:
         try:
-            values.append(float(line.strip()))
-        except ValueError:
-            continue
+            values.append(float(stream.get('duration', 'nan')))
+        except (ValueError, TypeError):
+            pass
+    values = [value for value in values if math.isfinite(value)]
     if not values:
-        return _has_audio_stream(filepath)
+        return bool(streams)
     return max(values) >= float(start) + float(duration) - 0.05
 
 
@@ -252,7 +286,7 @@ def _audio_source(index: int, has_audio: bool, start: float, duration: float) ->
 
 def _render_xfade_body_segment(input_path: str, start: float, duration: float,
                                output_path: str, codec: Optional[str], bitrate: str,
-                               video_fps: int, stage: str):
+                               video_fps: int, stage: str, preset=None, copy_plan=None):
     """裁出一个片段的"主体"（去掉两端转场窗口），统一格式。
 
     裁剪用**输入侧 -ss**：旧写法只靠 filter 里的 trim=start=...，ffmpeg 必须先把
@@ -262,6 +296,9 @@ def _render_xfade_body_segment(input_path: str, start: float, duration: float,
     """
     has_audio = _has_audio_stream(input_path)
     audio_filter = _audio_source(0, has_audio, 0, duration)
+    if copy_plan is not None and copy_plan.try_copy(
+            input_path, start, duration, output_path, audio_filter):
+        return True
     filter_complex = (
         f"[0:v]trim=duration={_format_seconds(duration)},"
         f"setpts=PTS-STARTPTS,fps={video_fps},format=yuv420p,settb=AVTB[v];"
@@ -274,14 +311,14 @@ def _render_xfade_body_segment(input_path: str, start: float, duration: float,
         '-filter_complex', filter_complex,
         '-map', '[v]', '-map', '[a]'
     ]
-    _run_ffmpeg_encode_with_fallback(cmd_prefix, output_path, codec, bitrate, stage)
+    _run_ffmpeg_encode_with_fallback(cmd_prefix, output_path, codec, bitrate, stage, preset)
 
 
 def _render_xfade_transition_segment(left_path: str, right_path: str,
                                      left_start: float, duration: float,
                                      output_path: str, codec: Optional[str], bitrate: str,
                                      video_fps: int, stage: str,
-                                     transition_name: str = "fade"):
+                                     transition_name: str = "fade", preset=None):
     """对相邻两片的重叠窗口做 xfade（视频）+ 音频交叉淡化。
 
     音频使用精确窗口上的显式 afade + amix，避免真实 AAC 尾部触发
@@ -322,7 +359,7 @@ def _render_xfade_transition_segment(left_path: str, right_path: str,
         '-filter_complex', filter_complex,
         '-map', '[vout]', '-map', '[aout]'
     ]
-    _run_ffmpeg_encode_with_fallback(cmd_prefix, output_path, codec, bitrate, stage)
+    _run_ffmpeg_encode_with_fallback(cmd_prefix, output_path, codec, bitrate, stage, preset)
 
 
 def _is_lockish_text(e: Exception) -> bool:
@@ -334,7 +371,7 @@ def _is_lockish_text(e: Exception) -> bool:
 
 def _concat_island_segments(segment_paths: list, list_file: str, output_path: str,
                             video_fps: int, bitrate: str = "5000k",
-                            codec: Optional[str] = None):
+                            codec: Optional[str] = None, preset=None, copy_plan=None):
     """concat 流拷贝拼接所有 body/transition 段。
 
     成品被其他程序占用（旧成片还在播放器里开着等）时先退让重试；流拷贝失败
@@ -347,6 +384,7 @@ def _concat_island_segments(segment_paths: list, list_file: str, output_path: st
     copy_cmd = [
         get_ffmpeg_binary('ffmpeg'), '-y', '-hide_banner', '-loglevel', 'warning',
         '-f', 'concat', '-safe', '0',
+        *(['-auto_convert', '0'] if copy_plan is not None else []),
         '-i', list_file,
         '-c', 'copy',
         *_mp4_codec_tag_args(codec),
@@ -373,20 +411,25 @@ def _concat_island_segments(segment_paths: list, list_file: str, output_path: st
             print(f"[Warning] 最终 concat 流拷贝失败，将回退重编码: {e}")
             break
     _run_ffmpeg_encode_with_fallback(reencode_prefix, output_path, codec,
-                                     bitrate, "transition island 最终 concat 重编码")
+                                     bitrate, "transition island 最终 concat 重编码", preset)
 
 
+@_with_probe_session
+@_with_concat_workspace
 def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1,
                                      codec: Optional[str] = None,
                                      bitrate: str = "5000k",
                                      video_fps: int = 60,
                                      temp_dir_name: str = "xfade_islands_tmp",
-                                     transition_name: str = "fade"):
+                                     transition_name: str = "fade",
+                                     force_render: bool = False, preset=None, *, work_dir=None):
     """低内存 xfade 拼接：每次只处理相邻两片的转场窗口，再 concat。
 
     仅调用 FFmpeg/FFprobe，不依赖 MoviePy 或 GPU 计算框架。
     片段需命名为 {数字前缀}_{...}.mp4 以便 sort_video_files 正确排序。
+    未提供 work_dir 时，返回文件的父目录由调用者在消费完成后删除。
     """
+    _render_checkpoint()
     # 这道检查以前定义了却没有调用点；xfade/apad 等滤镜都有最低版本要求，
     # 低版本应在拼接开始前就给出可操作报错，而不是跑到一半才失败。
     if transition_name not in XFADE_TRANSITIONS:
@@ -411,15 +454,20 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
     if len(sorted_files) == 1 or trans_time <= 0:
         return combine_full_video_direct(video_clip_path, auto_add_transition=False,
                                          trans_time=trans_time, codec=codec,
-                                         video_fps=video_fps)
+                                         video_fps=video_fps, bitrate=bitrate, preset=preset,
+                                         work_dir=work_dir)
 
     file_paths = [os.path.join(video_clip_path, f) for f in sorted_files]
     durations = []
     for fp in file_paths:
+        _render_checkpoint()
         duration = _get_video_duration(fp)
+        _render_checkpoint()
         if duration <= 0:
             raise ValueError(f"无法获取视频时长: {fp}")
-        durations.append(duration)
+        # Keep every cut on the output frame grid; container duration can
+        # include AAC padding and nonzero stream offsets.
+        durations.append(round(duration * video_fps) / video_fps)
 
     frame_epsilon = 1 / max(video_fps, 1)
     transition_times = []
@@ -429,19 +477,51 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
             durations[i] / 2 - frame_epsilon,
             durations[i + 1] / 2 - frame_epsilon
         )
-        transition_times.append(max_duration if max_duration > frame_epsilon else 0.0)
+        frames = max(0, math.floor(max_duration * video_fps + 1e-6))
+        transition_times.append(frames / video_fps)
 
-    output_path = os.path.join(TEMP_ROOT, "final_output.mp4")
-    temp_dir = os.path.join(TEMP_ROOT, temp_dir_name)
-    if os.path.exists(temp_dir):
-        shutil.rmtree(temp_dir)
-    os.makedirs(temp_dir, exist_ok=True)
+    assert work_dir is not None  # Guaranteed by _with_concat_workspace.
+    os.makedirs(work_dir, exist_ok=True)
+    output_path = os.path.join(work_dir, "final_output.mp4")
+    temp_dir = tempfile.mkdtemp(prefix=os.path.basename(temp_dir_name) + '-', dir=work_dir)
 
+    from .IslandCache import IslandCache
+    settings = {'codec': codec, 'bitrate': bitrate, 'fps': video_fps}
+    preset = normalize_encoder_preset(codec, preset)
+    if preset is not None:
+        settings['preset'] = preset
+    cache = IslandCache(video_clip_path, file_paths, settings, force=force_render)
     generated_segments = []
     success = False
     try:
+        # Only the tested no-B software preset can enter this path. The actual
+        # transitions, including encoder fallback, define the copy format.
+        copy_plan = None
+        prepared_transitions = {}
+        if codec == 'libx264' and preset == 'ultrafast':
+            from .BodyCopy import BodyCopyPlan, may_copy
+            if all(may_copy(path, video_fps) for path in file_paths):
+                for i, duration in enumerate(transition_times):
+                    if duration <= frame_epsilon:
+                        continue
+                    path = os.path.join(temp_dir, f'copy_reference_{i:04d}.mp4')
+                    left_start = durations[i] - duration
+                    cache.materialize(
+                        'transition', [file_paths[i], file_paths[i + 1]],
+                        [left_start, duration, transition_name], path,
+                        lambda i=i, duration=duration, path=path, left_start=left_start:
+                            _render_xfade_transition_segment(
+                                file_paths[i], file_paths[i + 1], left_start, duration,
+                                path, codec, bitrate, video_fps, f'转场 {i + 1}->{i + 2}',
+                                transition_name, preset))
+                    prepared_transitions[i] = path
+                candidate = BodyCopyPlan(list(prepared_transitions.values()), video_fps)
+                if candidate.signature is not None:
+                    copy_plan = candidate
+        body_windows = []
         segment_index = 0
         for i, file_path in enumerate(file_paths):
+            _render_checkpoint()
             left_transition = transition_times[i - 1] if i > 0 else 0.0
             right_transition = transition_times[i] if i < len(transition_times) else 0.0
             body_start = left_transition
@@ -452,10 +532,16 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
                 body_path = os.path.join(temp_dir, f"{segment_index:04d}_body_{i:04d}.mp4")
                 print(f"[Island] 生成主体片段 {i + 1}/{len(file_paths)}: "
                       f"start={body_start:.3f}, duration={body_duration:.3f}")
-                _render_xfade_body_segment(
-                    file_path, body_start, body_duration, body_path,
-                    codec, bitrate, video_fps, f"主体片段 {i + 1}"
-                )
+                window = [body_start, body_duration]
+                if copy_plan is not None:
+                    window.append(copy_plan.cache_key)
+                cache.materialize(
+                    'body', [file_path], window, body_path,
+                    lambda: _render_xfade_body_segment(
+                        file_path, body_start, body_duration, body_path,
+                        codec, bitrate, video_fps, f"主体片段 {i + 1}", preset,
+                        **({'copy_plan': copy_plan} if copy_plan is not None else {})))
+                body_windows.append((file_path, body_start, body_duration, body_path))
                 generated_segments.append(body_path)
                 segment_index += 1
             else:
@@ -468,11 +554,16 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
                         temp_dir, f"{segment_index:04d}_transition_{i:04d}_{i + 1:04d}.mp4")
                     left_start = durations[i] - transition_duration
                     print(f"[Island] 生成转场 {i + 1}->{i + 2}: duration={transition_duration:.3f}")
-                    _render_xfade_transition_segment(
-                        file_path, file_paths[i + 1], left_start, transition_duration,
-                        transition_path, codec, bitrate, video_fps, f"转场 {i + 1}->{i + 2}",
-                        transition_name
-                    )
+                    if i in prepared_transitions:
+                        transition_path = prepared_transitions[i]
+                    else:
+                        cache.materialize(
+                            'transition', [file_path, file_paths[i + 1]],
+                            [left_start, transition_duration, transition_name], transition_path,
+                            lambda: _render_xfade_transition_segment(
+                                file_path, file_paths[i + 1], left_start, transition_duration,
+                                transition_path, codec, bitrate, video_fps, f"转场 {i + 1}->{i + 2}",
+                                transition_name, preset))
                     generated_segments.append(transition_path)
                     segment_index += 1
                 else:
@@ -481,14 +572,39 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
         if not generated_segments:
             raise RuntimeError("transition island 未生成任何有效临时片段")
 
+        def reencode_bodies():
+            # A failed copy plan must not leave copied fragments in the old
+            # concat path. The original cache keys still describe encoded bodies.
+            for source, start, duration, destination in body_windows:
+                _render_checkpoint()
+                cache.materialize(
+                    'body', [source], [start, duration], destination,
+                    lambda source=source, start=start, duration=duration, destination=destination:
+                        _render_xfade_body_segment(
+                            source, start, duration, destination, codec, bitrate,
+                            video_fps, '主体直拷回退', preset))
+
+        if copy_plan is not None and not copy_plan.compatible(generated_segments):
+            reencode_bodies()
+            copy_plan = None
+        cache.unchanged()
         list_file = os.path.join(temp_dir, "concat_list.txt")
         _concat_island_segments(generated_segments, list_file, output_path,
-                                video_fps, bitrate, codec)
+                                video_fps, bitrate, codec, preset,
+                                **({'copy_plan': copy_plan} if copy_plan is not None else {}))
+        if copy_plan is not None and not copy_plan.compatible(generated_segments, output_path):
+            print('[Island] 直拷成片视频验证失败，回退主体重编码与原 concat')
+            reencode_bodies()
+            cache.unchanged()
+            _concat_island_segments(generated_segments, list_file, output_path,
+                                    video_fps, bitrate, codec, preset)
+        print(f'[IslandCache] 复用 {cache.hits} 段，新生成 {cache.misses} 段')
         # -f concat 对打不开的输入是"跳过它继续拼并返回 0"（实测 4 段只剩 0.42s），
         # 返回码不足以说明成片完整。期望值直接取"进清单的每一段实测时长之和"，
         # 不用 sum(durations) - sum(transition_times) 那个公式——过短的 body/transition
         # 会被跳过（上面有 continue 分支），公式会把没生成的那段也算进期望值。
         expect_total = sum(_get_video_duration(p) for p in generated_segments)
+        _render_checkpoint()
         got = _get_video_duration(output_path)
         # 容差按实测定标：TS remux 这条每段漂 24~28ms（0.4s/2s/10s 段长都一样，只随段数线性增），
         # 取 60ms/段留一倍多余量。少一整段是秒级量级，不会被这个容差放过。
@@ -508,28 +624,34 @@ def combine_full_video_xfade_islands(video_clip_path: str, trans_time: float = 1
         raise RuntimeError(f"transition island 拼接失败: {e}。临时文件保留在: {temp_dir}") from e
     finally:
         if success and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
+            try:
+                shutil.rmtree(temp_dir)
+            except OSError as exc:
+                print(f'[Island] 清理拼接目录失败：{type(exc).__name__}: {exc}｜目录：{temp_dir}')
 
 
 # ============================================================================
 # 无转场直接拼接（island 在单片段/零转场时的回退）
 # ============================================================================
 
+@_with_probe_session
+@_with_concat_workspace
 def combine_full_video_direct(video_clip_path: str, auto_add_transition: bool = False,
                               trans_time: float = 1, codec: Optional[str] = None,
                               bitrate: str = "5000k", video_fps: int = 60,
-                              transition_name: str = "fade"):
+                              transition_name: str = "fade", preset=None, *, work_dir=None):
     """拼接文件夹下所有 {数字前缀}_*.mp4 片段。
 
     - auto_add_transition=False：TS remux + concat 流拷贝（无转场，最快、最低内存）。
     - auto_add_transition=True ：转交 combine_full_video_xfade_islands（低内存 xfade）。
+    - 未提供 work_dir 时，返回文件的父目录由调用者在消费完成后删除。
     """
     check_ffmpeg_version()
     if auto_add_transition and trans_time > 0:
         return combine_full_video_xfade_islands(
             video_clip_path, trans_time=trans_time, codec=codec,
             bitrate=bitrate, video_fps=video_fps,
-            transition_name=transition_name)
+            transition_name=transition_name, preset=preset, work_dir=work_dir)
 
     print("[Info] --------------------开始拼接视频-------------------")
     t_concat_start = time.perf_counter()
@@ -548,13 +670,14 @@ def combine_full_video_direct(video_clip_path: str, auto_add_transition: bool = 
     if not sorted_files:
         raise ValueError("Error: 没有有效的视频片段文件！")
 
-    output_path = os.path.join(TEMP_ROOT, "final_output.mp4")
-    temp_dir = os.path.join(TEMP_ROOT, "temp_ts")
-    os.makedirs(temp_dir, exist_ok=True)
+    assert work_dir is not None  # Guaranteed by _with_concat_workspace.
+    os.makedirs(work_dir, exist_ok=True)
+    output_path = os.path.join(work_dir, "final_output.mp4")
+    temp_dir = tempfile.mkdtemp(prefix='temp_ts-', dir=work_dir)
 
     try:
         t_remux = time.perf_counter()
-        ts_list_file = os.path.join(TEMP_ROOT, "ts_files.txt")
+        ts_list_file = os.path.join(temp_dir, "ts_files.txt")
         expect_total = 0.0
         with open(ts_list_file, 'w', encoding='utf-8') as f:
             for i, file in enumerate(sorted_files):
@@ -621,13 +744,10 @@ def combine_full_video_direct(video_clip_path: str, auto_add_transition: bool = 
         print(f"视频拼接完成（{len(sorted_files)} 段 / {got:.2f}s）")
     finally:
         if os.path.exists(temp_dir):
-            for file in os.listdir(temp_dir):
-                os.remove(os.path.join(temp_dir, file))
-            os.rmdir(temp_dir)
-        for txt_file in ['ts_files.txt']:
-            txt_path = os.path.join(TEMP_ROOT, txt_file)
-            if os.path.exists(txt_path):
-                os.remove(txt_path)
+            try:
+                shutil.rmtree(temp_dir)
+            except OSError as exc:
+                print(f'[Island] 清理拼接目录失败：{type(exc).__name__}: {exc}｜目录：{temp_dir}')
 
     print(f"[Timer] 拼接(concat)总耗时: {time.perf_counter() - t_concat_start:.2f}s")
     return output_path

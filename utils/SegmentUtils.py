@@ -14,11 +14,11 @@ from moviepy import ImageClip
 from utils.DataUtils import sort_video_files
 from utils.ImageUtils import create_blank_image
 from utils.PageUtils import format_time_difference
-from utils.PathUtils import (is_artifact_valid, load_config, save_config,
+from utils.PathUtils import (APP_ROOT, is_artifact_valid, load_config, save_config,
                              ERROR_LOG_DIR, TEMP_GENERATED_DIR, write_error_log)
-from utils.Variables import (REVERSE_LEVEL_LABELS, image_root_path,
-                             SOFTWARE_ENCODER, XFADE_TRANSITIONS,
-                             fallback_encoder_on_failure)
+from utils.Variables import (REVERSE_LEVEL_LABELS, image_root_path, bgclips_path,
+                             audios_path, SOFTWARE_ENCODER, XFADE_TRANSITIONS,
+                             fallback_encoder_on_failure, normalize_encoder_preset)
 
 
 # ==================== 常量定义 ====================
@@ -48,7 +48,7 @@ GAIN_CLIP_MAX = 3.0
 #   同编号新旧文件同时存在 → 收哪份取决于 os.listdir 的顺序（实测旧文件赢了，
 #   0 号位置播的是上一轮那首歌）。
 RENDER_MANIFEST_NAME = 'render_manifest.json'
-LEGACY_SIGNATURE = 'legacy'   # 升级前渲的片段：没有指纹可对照，参数不变时按原样沿用
+LEGACY_SIGNATURE = 'legacy'   # 升级前没有可验证指纹的片段，必须重渲后再登记真实指纹
 
 
 class MissingClipInputError(ValueError):
@@ -62,6 +62,18 @@ class MissingClipInputError(ValueError):
     """
 
 
+def resolve_render_asset(path: Optional[str]) -> str:
+    """解析渲染素材：兼容当前目录路径，并以项目根目录兜底。"""
+    raw = (path or '').strip()
+    if not raw:
+        return ''
+    candidates = [raw] if os.path.isabs(raw) else [raw, os.path.join(APP_ROOT, raw)]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate).replace('\\', '/')
+    return os.path.abspath(candidates[-1]).replace('\\', '/')
+
+
 def resolve_clip_video_path(clip_config: dict) -> str:
     """谱面视频路径的唯一判据，**两条渲染路共用**。
 
@@ -70,8 +82,9 @@ def resolve_clip_video_path(clip_config: dict) -> str:
     现在两边都走这里：同一个异常类型、同一段可操作文案。
     """
     video = (clip_config.get('video') or '').strip()
-    if video and os.path.exists(video):
-        return os.path.abspath(video).replace('\\', '/')
+    resolved = resolve_render_asset(video)
+    if resolved and is_artifact_valid(resolved):
+        return resolved
     raise MissingClipInputError(
         f"谱面视频不可用（video 字段是空路径或文件不存在：{video or '（空）'}）"
         "—— 到【搜索、检查和下载视频】页补齐，或把视频按 曲ID-难度.mp4 放进 "
@@ -84,8 +97,9 @@ def resolve_clip_board_image(clip_config: dict) -> str:
     full_image = (clip_config.get('full_image') or '').strip()
     main_image = (clip_config.get('main_image') or '').strip()
     for cand in (full_image, main_image):
-        if cand and is_artifact_valid(cand):
-            return os.path.abspath(cand).replace('\\', '/')
+        resolved = resolve_render_asset(cand)
+        if resolved and is_artifact_valid(resolved):
+            return resolved
     raise MissingClipInputError(
         "成绩板图片不可用（main_image 与 full_image 都指向不存在的文件："
         f"{main_image or '（空）'} ｜ {full_image or '（空）'}）"
@@ -98,12 +112,14 @@ def _digest(payload: Any) -> str:
 
 
 def _file_stamp(path: Optional[str]) -> str:
-    """素材的 (mtime, size) 摘要；空路径/读不到都归一成固定串。"""
+    """素材路径、文件身份及纳秒级时间/大小摘要；空路径/读不到归一成固定串。"""
     if not path:
         return 'none'
     try:
-        st = os.stat(path)
-        return f"{int(st.st_mtime)}:{st.st_size}"
+        resolved = resolve_render_asset(path)
+        st = os.stat(resolved)
+        return _digest((os.path.normcase(resolved), st.st_dev, st.st_ino,
+                        st.st_mtime_ns, st.st_ctime_ns, st.st_size))
     except OSError:
         return 'missing'
 
@@ -142,6 +158,9 @@ def global_render_signature(encoder_param: dict, style_config: dict,
         # 而界面上看不出来。代价是升级后第一次渲染会整批重编（两条路各一次）。
         'loudness': 'per-clip-v2',
     }
+    preset = normalize_encoder_preset(encoder_param.get('codec'), encoder_param.get('preset'))
+    if preset is not None:
+        payload['preset'] = preset
     if bake_fades:
         payload['trans_enabled'] = bool(trans.get('enabled'))
         payload['trans_name'] = ((trans.get('name') or trans.get('transition') or 'fade')
@@ -151,17 +170,19 @@ def global_render_signature(encoder_param: dict, style_config: dict,
     return _digest(payload)
 
 
-def clip_render_signature(config: dict, bg_offset: float = 0.0) -> str:
-    """单个片段的指纹：它自己的参数 + 输入素材的 mtime/size + 背景起播偏移。
+def clip_render_signature(config: dict, bg_offset: float = 0.0,
+                          segment_type: Optional[str] = None) -> str:
+    """单段指纹包含自身输入、共享渲染素材的纳秒级文件戳及背景起播偏移。
 
-    bg_offset 是渲染时按前序片段累计注入的派生值，但**不是**可以忽略的量：前序片段
-    时长变了（顺序、本段参数都没变）时，本段背景会从循环的另一秒起播。旧写法把它
-    排除在外，于是只改上一首的时长，下一段的背景画面已经换了、指纹却仍判"新鲜"。
-    顺序变化本身会改文件名前缀，不计入这里也不会漏判。两条渲染路必须传同一个累计口径
-    （intro→main→ending），否则混用时会互相判废/误复用。
+    ``bg_offset`` 会改变循环背景的实际起播位置。信息片段包含 BGM；主片段使用谱面音频。
+    调用方未提供 ``segment_type`` 时保守纳入 BGM，以兼容旧调用方。
     """
+    shared = {'background': _file_stamp(f"{bgclips_path}/bg.mp4")}
+    if segment_type != 'video' and not config.get('no_sound'):
+        shared['bgm'] = _file_stamp(f"{audios_path}/bgm.mp3")
     return _digest({
         'id': config.get('id'),
+        'segment_type': segment_type,
         'duration': config.get('duration'),
         'start': config.get('start'),
         'end': config.get('end'),
@@ -172,6 +193,7 @@ def clip_render_signature(config: dict, bg_offset: float = 0.0) -> str:
         'bg_offset': round(float(bg_offset or 0.0), 3),
         'src': {name: _file_stamp(config.get(name))
                 for name in ('main_image', 'full_image', 'video')},
+        'shared': shared,
     })
 
 
@@ -192,12 +214,14 @@ def read_render_manifest(final_clips_dir: str) -> Optional[dict]:
 
 
 def write_render_manifest(final_clips_dir: str, global_sig: str,
-                          clips: Dict[str, str]) -> None:
+                          clips: Dict[str, str], expected_clips=None) -> None:
     """落盘渲染指纹清单（save_config 是原子写）。失败只警告，不打断已经渲好的产物。"""
     path = os.path.join(final_clips_dir, RENDER_MANIFEST_NAME)
     try:
         save_config(path, {'global': global_sig, 'clips': clips,
-                           'written_at': datetime.now().isoformat(timespec='seconds')})
+                           'written_at': datetime.now().isoformat(timespec='seconds'),
+                           **({'expected_clips': list(expected_clips)}
+                              if expected_clips is not None else {})})
     except (OSError, ValueError) as e:
         print(f"[!] 渲染指纹清单没写进去，下次渲染可能沿用陈旧片段（{path}）："
               f"{type(e).__name__}: {e}")
@@ -230,22 +254,29 @@ _bg_duration_cache: Dict[str, float] = {}
 
 
 def get_bg_duration(bg_video_path: str) -> float:
-    """背景视频时长（秒），进程级缓存；探测失败返回 0.0（调用方据此跳过取模）。"""
-    cached = _bg_duration_cache.get(bg_video_path)
+    """按文件身份缓存背景时长；失败或探测期间发生替换时不缓存。"""
+    resolved = resolve_render_asset(bg_video_path)
+    identity = _file_stamp(resolved)
+    cacheable = identity not in ('none', 'missing')
+    cached = _bg_duration_cache.get(identity) if cacheable else None
     if cached is not None:
         return cached
-    duration = 0.0
     try:
-        from utils.Quadrants.RenderIO import get_ffmpeg_binary
+        from utils.Quadrants.RenderIO import get_ffmpeg_binary, _cache_put
         result = subprocess.run(
             [get_ffmpeg_binary('ffprobe'), '-v', 'error', '-show_entries',
-             'format=duration', '-of', 'csv=p=0', bg_video_path],
+             'format=duration', '-of', 'csv=p=0', resolved],
             capture_output=True, text=True, timeout=30, encoding='utf-8')
+        if result.returncode != 0:
+            raise ValueError(f'ffprobe 返回码 {result.returncode}')
         duration = float(result.stdout.strip())
+        if not np.isfinite(duration) or duration <= 0:
+            raise ValueError(f'无效背景时长: {duration}')
     except Exception as e:
         print(f"[SegmentUtils] Warning: 背景视频时长探测失败({bg_video_path}): {e}")
-        duration = 0.0
-    _bg_duration_cache[bg_video_path] = duration
+        return 0.0
+    if cacheable and _file_stamp(resolved) == identity:
+        _cache_put(_bg_duration_cache, identity, duration)
     return duration
 
 
@@ -406,7 +437,8 @@ class VideoGenerator:
         codec = resolve_encoder(self.encoder_param)
         self.encoder_name = codec
         args = ['-vcodec', codec]
-        args.extend(encoder_tuning(codec))
+        preset = normalize_encoder_preset(codec, self.encoder_param.get('preset'))
+        args.extend(encoder_tuning(codec) if preset is None else encoder_tuning(codec, preset))
         return args
     
     def _build_base_ffmpeg_args(self) -> List[str]:
@@ -548,12 +580,14 @@ class InfoSegmentGenerator(VideoGenerator):
                     getattr(self, 'encoder_name', SOFTWARE_ENCODER))
                 if fallback:
                     print(f"[SegmentUtils] {self.encoder_name} 编码失败，回退 {fallback} 重试: {hw_err}")
-                    cmd = _make_cmd(['-vcodec', fallback, '-preset', 'medium'])
+                    from utils.Variables import encoder_tuning
+                    cmd = _make_cmd(['-vcodec', fallback] + encoder_tuning(fallback))
                     _run_encode(cmd)
                     # 兜底成功 = 这段真是 libx264 编的。把结论写回这批共用的字典，
                     # 让 finally 里重算的指纹记的是实际产物用的那一个——宁可下一轮
                     # 多判一次过期整批重渲，也不许硬编段与软编段在同一份清单里都自称新鲜。
                     self.encoder_param['codec'] = fallback
+                    self.encoder_param.pop('preset', None)
                 else:
                     if getattr(self, 'encoder_name', SOFTWARE_ENCODER) != SOFTWARE_ENCODER:
                         print(f"[SegmentUtils] {self.encoder_name} 编码失败；H.265 不跨族"
@@ -576,7 +610,7 @@ class InfoSegmentGenerator(VideoGenerator):
     def _get_bg_video_path(self) -> str:
         """获取背景视频路径"""
         from utils.Variables import bgclips_path
-        path = os.path.abspath(f"{bgclips_path}/bg.mp4").replace('\\', '/')
+        path = resolve_render_asset(f"{bgclips_path}/bg.mp4")
         if not os.path.exists(path):
             raise FileNotFoundError(f"背景视频不存在: {path}")
         return path
@@ -602,7 +636,7 @@ class InfoSegmentGenerator(VideoGenerator):
         if no_overlay:
             print(f"信息: 片段 {clip_id} 已禁用底板图像")
             return None
-        raw = (clip_config.get('full_image') or '').strip()
+        raw = resolve_render_asset(clip_config.get('full_image'))
         if not raw:
             print(f"信息: 片段 {clip_id} 声明了底图页但没有底图路径，按纯背景渲染")
             return None
@@ -621,7 +655,7 @@ class InfoSegmentGenerator(VideoGenerator):
         # 勾了静音反而会把 BGM 路径带回去
         if clip_config.get('no_sound'):
             return None
-        path = os.path.abspath(f"{audios_path}/bgm.mp3").replace('\\', '/')
+        path = resolve_render_asset(f"{audios_path}/bgm.mp3")
         return path if os.path.exists(path) else None
     
     # def _build_ffmpeg_command(self, clip_config: dict, bg_video_path: str,
@@ -805,12 +839,14 @@ class VideoSegmentGenerator(VideoGenerator):
                     getattr(self, 'encoder_name', SOFTWARE_ENCODER))
                 if fallback:
                     print(f"[SegmentUtils] {self.encoder_name} 编码失败，回退 {fallback} 重试: {hw_err}")
-                    cmd = _make_cmd(['-vcodec', fallback, '-preset', 'medium'])
+                    from utils.Variables import encoder_tuning
+                    cmd = _make_cmd(['-vcodec', fallback] + encoder_tuning(fallback))
                     _run_encode(cmd)
                     # 兜底成功 = 这段真是 libx264 编的。把结论写回这批共用的字典，
                     # 让 finally 里重算的指纹记的是实际产物用的那一个——宁可下一轮
                     # 多判一次过期整批重渲，也不许硬编段与软编段在同一份清单里都自称新鲜。
                     self.encoder_param['codec'] = fallback
+                    self.encoder_param.pop('preset', None)
                 else:
                     if getattr(self, 'encoder_name', SOFTWARE_ENCODER) != SOFTWARE_ENCODER:
                         print(f"[SegmentUtils] {self.encoder_name} 编码失败；H.265 不跨族"
@@ -852,7 +888,7 @@ class VideoSegmentGenerator(VideoGenerator):
     #     darkness = self.style_config['darkness']
         
     #     # 文件路径
-    #     bg_video_path = os.path.abspath(f"{bgclips_path}/bg.mp4").replace('\\', '/')
+    #     bg_video_path = resolve_render_asset(f"{bgclips_path}/bg.mp4")
     #     main_image_path = self._get_main_image_path(clip_config)
     #     video_path = self._get_video_path(clip_config)
         
@@ -918,7 +954,7 @@ class VideoSegmentGenerator(VideoGenerator):
         start_time = clip_config['start']
         darkness = self.style_config['darkness']
         
-        bg_video_path = os.path.abspath(f"{bgclips_path}/bg.mp4").replace('\\', '/')
+        bg_video_path = resolve_render_asset(f"{bgclips_path}/bg.mp4")
         main_image_path = self._get_main_image_path(clip_config)
         video_path = self._get_video_path(clip_config)
 
@@ -1106,21 +1142,22 @@ def clip_is_fresh(output_file: str, *, force_render: bool, global_sig: Optional[
 
     底线是非零字节（0 字节的失败产物算"已渲染"会被拼进成片，画面缺一段而界面显示成功）；
     在此之上还要求全局参数没变、且该片段的参数指纹与清单里的记录一致。
-    目录里还没有清单（升级前的旧产物）时按原样沿用，本次收尾再把它们记成 legacy。
+    没有清单或只有 legacy 标记的旧产物无法验证，保守重渲并登记真实指纹。
     """
     if force_render or not is_artifact_valid(output_file):
         return False
-    if not global_sig or not manifest:
-        return True         # 不参与指纹判定 / 无指纹时代：旧行为
-    if manifest.get('global') != global_sig:
-        return False        # 全局参数换过：这批产物不是本次参数的结果
-    if not clip_sigs:
-        return True
+    if not global_sig:
+        return True         # 调用方显式不参与指纹判定时保留原 API 行为
+    if not manifest or manifest.get('global') != global_sig:
+        return False        # 无法验证旧产物 / 全局参数换过
     name = os.path.basename(output_file)
     recorded = (manifest.get('clips') or {}).get(name)
-    if recorded == LEGACY_SIGNATURE:
-        return True         # 没有可比对的指纹，参数没变就照旧沿用
-    return recorded == clip_sigs.get(name)
+    if not recorded or recorded == LEGACY_SIGNATURE:
+        return False        # 未验证片段不能冒用本次指纹
+    if clip_sigs is None:
+        return True
+    expected = clip_sigs.get(name)
+    return bool(expected and recorded == expected)
 
 
 def check_rendered_clips_multithreaded(
@@ -1265,11 +1302,12 @@ def render_all_video_clips(
     # 片段顺序与编号必须和 check_rendered_clips_multithreaded 完全一致
     # （intro → main → ending，前缀递增），否则指纹会记到别人的文件上。
     clip_name = lambda p, cfg: f"{p}_{cfg['id']}.mp4"
-    ordered: List[Tuple[int, dict]] = []
+    ordered: List[Tuple[int, dict, str]] = []
     _p = 0
     for segment_type in ['intro', 'main', 'ending']:
+        clip_kind = 'video' if segment_type == 'main' else 'info'
         for config in resources.get(segment_type, []):
-            ordered.append((_p, config))
+            ordered.append((_p, config, clip_kind))
             _p += 1
     # 编码器与帧率都在算指纹之前定下来并写回：指纹、每段的 -vcodec、拼接阶段读的是
     # 同一个 encoder_param，谁都不许再各自挑一次（以前页面写 libx264、渲染器却自己探测，
@@ -1282,8 +1320,9 @@ def render_all_video_clips(
     # 注入、不写进指纹，就会复用一段背景起点不同的旧产物，而画面上没人看得出来。
     clip_sigs: Dict[str, str] = {}
     _sig_bg = 0.0
-    for _p, _cfg in ordered:
-        clip_sigs[clip_name(_p, _cfg)] = clip_render_signature(_cfg, bg_offset=_sig_bg)
+    for _p, _cfg, _kind in ordered:
+        clip_sigs[clip_name(_p, _cfg)] = clip_render_signature(
+            _cfg, bg_offset=_sig_bg, segment_type=_kind)
         _sig_bg += float(_cfg.get('duration', 0) or 0)
     manifest = read_render_manifest(final_clips_dir)
     manifest_clips = (manifest or {}).get('clips') or {}
@@ -1293,9 +1332,9 @@ def render_all_video_clips(
         resources, final_clips_dir, force_render, global_sig=global_sig,
         clip_sigs=clip_sigs
     )
-    if manifest is None and existing:
-        print("[SegmentUtils] 片段目录里还没有渲染指纹：这批旧片段本次按原样沿用，"
-              "若成片出现尺寸/画质不一致或混入旧内容，勾选「覆盖已存在的视频」重渲一次即可建立指纹。")
+    if manifest is None and to_render:
+        print("[SegmentUtils] 片段目录里没有可验证的渲染指纹："
+              "本次重渲旧片段并建立真实指纹，后续可按片段参数复用。")
     
     print(f"需要渲染 {len(to_render)} 个新片段，跳过 {len(existing)} 个已存在片段")
     
@@ -1311,7 +1350,15 @@ def render_all_video_clips(
     vfile_prefix = 0
     bg_elapsed = 0.0   # bg 连续循环：累计本片段之前所有片段的时长（秒）
     failed: List[str] = []   # 编码失败的片段；不回报的话调用方会以为整片渲染成功
-    kept_signatures: Dict[str, str] = {}   # 本次结束时磁盘上确实可用的片段 → 指纹
+    fresh_names = {
+        clip_name(prefix, cfg) for prefix, cfg, _kind in ordered
+        if clip_is_fresh(os.path.join(final_clips_dir, clip_name(prefix, cfg)),
+                         force_render=force_render, global_sig=global_sig,
+                         manifest=manifest, clip_sigs=clip_sigs)
+    }
+    kept_signatures: Dict[str, str] = {
+        name: manifest_clips.get(name, LEGACY_SIGNATURE) for name in fresh_names
+    }  # 按输出文件名保留可复用片段，重复配置不能互相冒用指纹
     done_count = 0     # 已尝试渲染的段数，只给 progress 用
     total_to_render = len(to_render)
 
@@ -1340,7 +1387,7 @@ def render_all_video_clips(
             # 最终输出路径（保存到 final_clips_dir）
             final_output_file = os.path.join(final_clips_dir, name)
             
-            if config in to_render:
+            if name not in fresh_names:
                 if segment_type == "info":
                     print(f"开始处理头尾: {name}")
                     generator = InfoSegmentGenerator(encoder_param, style_config, timestamp)
@@ -1393,7 +1440,7 @@ def render_all_video_clips(
         write_render_manifest(final_clips_dir,
                               global_render_signature(encoder_param, style_config,
                                                       trans_param, bake_fades),
-                              kept_signatures)
+                              kept_signatures, expected_clips=clip_sigs)
 
     if failed:
         print(f"[SegmentUtils] 警告：{len(failed)} 个片段没有产出文件，"
@@ -1449,7 +1496,7 @@ def _unify_audio(sorted_files: List[str], final_clips_dir: str,
     渲染收尾时会被一并清掉。必须在 concat 之前做：`-c copy` 拼接对采样率/声道数
     不一致的输入只会按第一段建轨，后续段的时间基全错（见 _build_base_ffmpeg_args）。
     """
-    from utils.Quadrants.RenderIO import get_ffmpeg_binary
+    from utils.Quadrants.RenderIO import get_ffmpeg_binary, run_owned_complete
     tmp_dir = os.path.join(TEMP_GENERATED_DIR, 'audio_unify')
     os.makedirs(tmp_dir, exist_ok=True)
     replaced = {}
@@ -1459,16 +1506,16 @@ def _unify_audio(sorted_files: List[str], final_clips_dir: str,
         if sig is None or sig == target:
             continue
         dst = os.path.join(tmp_dir, name)
-        r = subprocess.run(
+        returncode, _out, stderr = run_owned_complete(
             [get_ffmpeg_binary('ffmpeg'), '-y', '-hide_banner', '-loglevel', 'error',
              '-i', src, '-map', '0:v:0', '-map', '0:a:0', '-c:v', 'copy',
              '-c:a', target[0], '-ar', str(target[1]), '-ac', str(target[2]), dst],
-            capture_output=True, text=True, timeout=600, encoding='utf-8')
-        if r.returncode == 0 and os.path.exists(dst):
+            encoding='utf-8', timeout=600)
+        if returncode == 0 and os.path.exists(dst):
             replaced[name] = dst
         else:
             print(f"[SegmentUtils] 警告：{name} 音频规范化失败，仍按原样拼接："
-                  f"{(r.stderr or '')[-160:]}")
+                  f"{(stderr or '')[-160:]}")
     return replaced
 
 
@@ -1491,7 +1538,11 @@ def concat_clip_list(final_clips_dir: str) -> Optional[List[str]]:
         return None
     clips = manifest.get('clips') or {}
     if not clips:
-        return None
+        raise ValueError("渲染清单为空，拼接中止以免沿用目录里的旧片段。请重新渲染片段")
+    expected = manifest.get('expected_clips')
+    if expected is not None and set(expected) != set(clips):
+        missing = sorted(set(expected) - set(clips))
+        raise ValueError(f"本轮渲染清单尚未完成，缺少片段：{missing[:8]}。请继续渲染后再拼接")
     ordered = sorted(clips.keys(), key=_clip_order_key)
     absent = [n for n in ordered if not is_artifact_valid(os.path.join(final_clips_dir, n))]
     if absent:
@@ -1561,7 +1612,8 @@ def combine_full_video_direct(final_clips_dir: str, username: str) -> str:
         mp4_list_file = os.path.join(final_clips_dir, "mp4_files.txt")
         with open(mp4_list_file, 'w', encoding='utf-8') as f:
             for full_path in sorted_files:
-                f.write("file '%s'\n" % os.path.abspath(full_path).replace('\\', '/'))
+                safe_path = os.path.abspath(full_path).replace('\\', '/').replace("'", "'\\''")
+                f.write(f"file '{safe_path}'\n")
         
         # 拼接输出为 MP4（输出到 final_clips_dir 目录）
         output_path = os.path.join(final_clips_dir, f"{username}_Best50.mp4")
@@ -1586,7 +1638,7 @@ def combine_full_video_direct(final_clips_dir: str, username: str) -> str:
         if os.path.exists(output_path):
             print(f"[信息] 输出目录里已有 {os.path.basename(output_path)}，"
                   f"本次拼接成功后才会替换它")
-        from utils.Quadrants.RenderIO import get_ffmpeg_binary
+        from utils.Quadrants.RenderIO import get_ffmpeg_binary, run_owned_complete
         cmd = [
             get_ffmpeg_binary('ffmpeg'), '-y',
             '-hide_banner',
@@ -1602,12 +1654,12 @@ def combine_full_video_direct(final_clips_dir: str, username: str) -> str:
             '-f', 'mp4',
             staged_out,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
-        if result.returncode != 0 or not is_artifact_valid(staged_out):
+        returncode, _out, stderr = run_owned_complete(cmd, encoding='utf-8', timeout=600)
+        if returncode != 0 or not is_artifact_valid(staged_out):
             _discard_staged(staged_out)
-            tail = ' / '.join((result.stderr or '').strip().splitlines()[-3:])
+            tail = ' / '.join((stderr or '').strip().splitlines()[-3:])
             raise RuntimeError(
-                f"拼接失败（ffmpeg 返回码 {result.returncode}）："
+                f"拼接失败（ffmpeg 返回码 {returncode}）："
                 f"{tail or '没有错误输出，且没有产出文件'}；上一次的成功成片未被改动")
 
         got = _probe_duration(staged_out)

@@ -80,6 +80,8 @@ class EmptyFilterResult(Exception):
 
 
 def _num(value):
+    if isinstance(value, bool):
+        return None
     try:
         return float(value)
     except (TypeError, ValueError):

@@ -37,7 +37,8 @@ from utils.PathUtils import is_artifact_valid
 # Quadrants，所以这里在模块级导入不会成环）。响度对齐增益同理共用一份：以前 GPU 路自己
 # 算了一遍（info，夹在 ±9.5）并且对 main 干脆写死 0，两条路对同一段素材的音量不一致。
 from utils.SegmentUtils import (MissingClipInputError, resolve_clip_board_image,
-                                resolve_clip_video_path, measure_audio_gain_db)
+                                resolve_clip_video_path, resolve_render_asset,
+                                measure_audio_gain_db)
 
 from . import QuadAccel
 from .QuadAccel import (
@@ -92,6 +93,7 @@ class RenderContext:
     style_config: dict = field(default_factory=dict)
     # AV1 解码后端：auto / msmf / ffmpeg（见 RenderIO.VideoFrameReader）。
     av1_decoder: str = 'auto'
+    preset: Optional[str] = None
     # 日志去重的游标不是构造参数，用 field(init=False) 声明成真正的字段：
     # 只在 __post_init__ 里首次赋值的话，静态上它不算这个类的成员。
     _last_geom_print: Optional[tuple] = field(default=None, init=False)
@@ -113,6 +115,30 @@ from .RenderIO import SegmentRenderError  # noqa: E402,F401
 # 帧流水线辅助
 # ============================================================================
 
+class _FrameCompositionCache:
+    """片段内复用不可变输入的基础合成；每次仍交出独立输出数组。"""
+
+    def __init__(self, compositor, enabled=True):
+        self.compositor = compositor
+        self.enabled = enabled
+        self._inputs = None
+        self._output = None
+
+    def composite(self, frames):
+        if not self.enabled:
+            self.compositor.update_bg(frames[0])
+            return self.compositor.composite(*frames[1:])
+        if (self._output is None or self._inputs is None or len(frames) != len(self._inputs)
+                or any(frame is not previous for frame, previous in zip(frames, self._inputs))):
+            self.compositor.update_bg(frames[0])
+            output = self.compositor.composite(*frames[1:])
+            self._output = output.copy()
+            self._inputs = tuple(frames)
+            return output
+        # 缓存本身不交给下游：编码或淡入淡出不得修改以后复用的像素。
+        return self._output.copy()
+
+
 def _apply_fade(out_frame: np.ndarray, idx: int, total_frames: int,
                 fade_in_frames: int, fade_out_frames: int) -> np.ndarray:
     """按帧索引做淡入/淡出亮度斜坡（fade=0 时原样返回）。"""
@@ -126,7 +152,8 @@ def _apply_fade(out_frame: np.ndarray, idx: int, total_frames: int,
 
 
 def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
-                        progress_callback=None, clip_name="", queue_size=8):
+                        progress_callback=None, clip_name="", queue_size=8,
+                        abort_fn=None):
     """多阶段线程流水线，重叠 解码（可多路并行）/ GPU 合成 / 编码 以逼近 max(各阶段) 的吞吐。
 
     - 解码线程（每路一个）：decode_fn(idx) -> data。cv2 解码/缩放释放 GIL，
@@ -144,12 +171,14 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
     每路队列按路数均分 queue_size，内存恒定。主循环按 total_frames 计数逐帧从
     各路取帧配对（各路产出严格等量，天然 lockstep）；生产者死亡/出错时经
     errors 上抛，不会静默卡死。
-    返回 {'elapsed': 总墙钟秒, 'frames': 已合成帧数, 'stage_ms': 各阶段累计毫秒}。
+    返回 elapsed（总墙钟秒）、frames（合成帧数）、stage_ms（阶段累计毫秒）；
+    QUAD_PROFILE=1 时另含 queue_profile（逐队列生产数、采样峰值和入队阻塞统计）。
     """
     stage_names = [stage for _, stage in producers]
     if total_frames <= 0:
         return {"elapsed": 0.0, "frames": 0,
-                "stage_ms": {name: 0.0 for name in (*stage_names, "composite", "encode")}}
+                "stage_ms": {name: 0.0 for name in (*stage_names, "composite", "encode")},
+                "queue_profile": {}}
 
     per_q = max(2, queue_size // len(producers))
     queues = [_queue.Queue(maxsize=per_q) for _ in producers]
@@ -162,6 +191,40 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
     # 用于确认流水线短板——优化前先有数据。
     stage_ms = {name: 0.0 for name in (*stage_names, "composite", "encode")}
     stage_lock = threading.Lock()
+    profile_queues = os.environ.get('QUAD_PROFILE', '0') == '1'
+    queue_profile = {}
+    if profile_queues:
+        stage_ms.update({f'wait_{name}': 0.0 for name in (*stage_names, 'output')})
+        queue_profile = {
+            name: {'produced': 0, 'put_block_count': 0, 'put_full_count': 0,
+                   'put_block_ms': 0.0, 'peak_depth': 0}
+            for name in stage_names
+        }
+        queue_profile['output'] = {
+            'produced': 0, 'put_block_count': 0, 'put_full_count': 0,
+            'put_block_ms': 0.0, 'peak_depth': 0,
+        }
+
+    def _queue_put(q, item, name):
+        # 单次有界入队：重试及取消/编码失败检查仍由各调用方负责。
+        if not profile_queues:
+            q.put(item, timeout=0.1)
+            return
+        stats = queue_profile[name]  # 每条队列只有一个生产者，收尾 join 后读取。
+        try:
+            q.put_nowait(item)
+        except _queue.Full:
+            stats['put_block_count'] += 1
+            started = time.perf_counter()
+            try:
+                q.put(item, timeout=0.1)
+            except _queue.Full:
+                stats['put_full_count'] += 1
+                raise
+            finally:
+                stats['put_block_ms'] += (time.perf_counter() - started) * 1000.0
+        stats['produced'] += 1
+        stats['peak_depth'] = max(stats['peak_depth'], q.qsize())
 
     def _acc(stage, t0):
         dt = (time.perf_counter() - t0) * 1000.0
@@ -179,7 +242,7 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
                 _acc(stage, _t0)
                 while not stop.is_set():
                     try:
-                        q.put((idx, data), timeout=0.1)
+                        _queue_put(q, (idx, data), stage)
                         break
                     except _queue.Full:
                         continue
@@ -189,6 +252,10 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
     def _next_frame(q, thread, stage):
         """按序取一帧；生产者已退出且队列空 → 上抛其记录的异常（不静默卡死）。"""
         while True:
+            render_checkpoint()
+            if errors:
+                err_stage, error = errors[0]
+                raise RuntimeError(f"渲染流水线 {err_stage} 阶段失败: {error}") from error
             try:
                 return q.get(timeout=0.1)
             except _queue.Empty:
@@ -230,7 +297,10 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
         for idx in range(total_frames):
             frames = []
             for q, t, stage in zip(queues, dts, stage_names):
+                wait_start = time.perf_counter() if profile_queues else 0.0
                 item = _next_frame(q, t, stage)
+                if profile_queues:
+                    _acc(f'wait_{stage}', wait_start)
                 if item is None:
                     break
                 frames.append(item[1])
@@ -242,19 +312,30 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
             _acc("composite", _t0)
             frames_done += 1
             # 编码线程若已死，避免在满队列上永久阻塞
+            wait_start = time.perf_counter() if profile_queues else 0.0
             while True:
+                render_checkpoint()
+                if errors:
+                    raise RuntimeError("编码流水线已失败") from errors[0][1]
                 try:
-                    q_out.put((idx, out_frame), timeout=0.1)
+                    _queue_put(q_out, (idx, out_frame), 'output')
                     break
                 except _queue.Full:
                     if not et.is_alive():
                         raise RuntimeError("编码线程已退出，无法继续写入")
+            if profile_queues:
+                _acc('wait_output', wait_start)
             if progress_callback:
                 progress_callback(idx + 1, total_frames, clip_name)
     except BaseException as e:  # noqa: BLE001
         errors.append(("composite", e))
     finally:
         stop.set()
+        if errors and abort_fn is not None:
+            try:
+                abort_fn()
+            except Exception as cleanup_error:
+                errors.append(("abort", cleanup_error))
         try:
             q_out.put(SENTINEL, timeout=1.0)
         except _queue.Full:
@@ -263,11 +344,38 @@ def _run_frame_pipeline(total_frames, producers, composite_fn, write_fn,
             t.join(timeout=10.0)
         et.join(timeout=10.0)
 
+    lingering = [t.name for t in (*dts, et) if t.is_alive()]
+    if lingering:
+        # Python 线程不能安全强杀；继续返回会让旧任务在后台持有解码器/
+        # 编码管道，下一次渲染可能与它交叉写入。把残留明确升级为失败，
+        # 让上层清理 FFmpeg 并停止接收本次片段结果。
+        errors.insert(0, ("pipeline", RuntimeError(
+            "渲染流水线线程在 10 秒收尾期限后仍存活: "
+            + ", ".join(lingering))))
+        if abort_fn is not None:
+            try:
+                abort_fn()
+            except Exception as cleanup_error:
+                errors.append(("abort", cleanup_error))
+        # 必须持有资源与任务锁直到 native read/write 退出，避免并发 release。
+        for thread in (*dts, et):
+            thread.join()
+
     elapsed = time.perf_counter() - t_start
     if errors:
         stage, e = errors[0]
         raise RuntimeError(f"渲染流水线 {stage} 阶段失败: {e}") from e
-    return {"elapsed": elapsed, "frames": frames_done, "stage_ms": stage_ms}
+    if profile_queues:
+        waits = ' | '.join(f'{key}={value / max(frames_done, 1):.3f}ms/frame'
+                           for key, value in stage_ms.items() if key.startswith('wait_'))
+        print('[QuadProfile] main-thread queues | ' + waits)
+        for name, stats in queue_profile.items():
+            print(f"[QuadProfile] queue {name} | produced={stats['produced']} "
+                  f"peak={stats['peak_depth']} full={stats['put_full_count']} "
+                  f"blocked={stats['put_block_count']} "
+                  f"put_block={stats['put_block_ms'] / max(frames_done, 1):.3f}ms/frame")
+    return {"elapsed": elapsed, "frames": frames_done, "stage_ms": stage_ms,
+            "queue_profile": queue_profile}
 
 
 # ============================================================================
@@ -294,7 +402,7 @@ def render_info_segment(
     # bg_page 仅剩旧存档兼容语义（静态背景板），新配置不再产生它。
     no_overlay = clip_config.get('no_overlay', False)
     bg_page = clip_config.get('bg_page', False)
-    full_image_path = clip_config.get('full_image') or ''
+    full_image_path = resolve_render_asset(clip_config.get('full_image'))
 
     overlay_image = None
     if no_overlay:
@@ -323,7 +431,7 @@ def render_info_segment(
     writer = None
     try:
         # 1. 背景视频
-        bg_video_path = os.path.abspath(f"{bgclips_path}/bg.mp4")
+        bg_video_path = resolve_render_asset(f"{bgclips_path}/bg.mp4")
         if not os.path.exists(bg_video_path):
             raise FileNotFoundError(f"背景视频不存在: {bg_video_path}")
         # profiling 实测：对本项目 bg.mp4，cv2 软解(~9.3ms/帧) 快于 ffmpeg -hwaccel
@@ -335,7 +443,7 @@ def render_info_segment(
         # 2. 音频（{audios_path}/bgm.mp3，no_sound 可静音）
         audio_path = None
         if not clip_config.get('no_sound', False):
-            audio_path = os.path.abspath(f"{audios_path}/bgm.mp3")
+            audio_path = resolve_render_asset(f"{audios_path}/bgm.mp3")
             if not os.path.exists(audio_path):
                 print(f"[QuadRenderer] 警告: BGM 文件不存在: {audio_path}")
                 audio_path = None
@@ -351,7 +459,7 @@ def render_info_segment(
         # 4. 合成器（2 层模式）
         compositor = FrameCompositor(
             "info", placeholder_bg, darkness, ctx.resolution,
-            overlay_image=overlay_image,
+            overlay_image=overlay_image, reuse_frames=True,
         )
 
         # 5. FFmpeg 写入器
@@ -359,6 +467,7 @@ def render_info_segment(
             output_path, ctx.resolution[0], ctx.resolution[1],
             ctx.fps, ctx.codec, ctx.bitrate,
             audio_path, 0, duration, fade_in, fade_out, volume_adjust_db,
+            preset=ctx.preset,
         )
 
         # 6. 流水线渲染（解码线程 → 当前渲染线程合成 → 编码线程）
@@ -383,14 +492,16 @@ def render_info_segment(
                 last_bg_frame = resize_host(bg_frame, ctx.resolution)
             return last_bg_frame
 
+        composition_cache = _FrameCompositionCache(
+            compositor, enabled=bg_pump.step <= 0.5 and QuadAccel.quad_backend() != 'cpu')
+
         def _composite(idx, frames):
-            compositor.update_bg(frames[0])
-            out_frame = compositor.composite()
+            out_frame = composition_cache.composite(frames)
             return _apply_fade(out_frame, idx, total_frames, fade_in_frames, fade_out_frames)
 
         stats = _run_frame_pipeline(
             total_frames, [(_decode_bg, "decode")], _composite, writer.write_frame,
-            progress_callback, clip_id,
+            progress_callback, clip_id, abort_fn=writer.discard,
         )
         if total_frames > 0:
             n = max(stats['frames'], 1)
@@ -399,6 +510,7 @@ def render_info_segment(
                   f"解码 {sm['decode'] / n:.2f} / 合成 {sm['composite'] / n:.2f} / "
                   f"编码 {sm['encode'] / n:.2f} ms/帧")
 
+        compositor.print_profile(stats['frames'])
         writer.close()
         bg_reader.close()
         print(f"[QuadRenderer] 信息片段渲染完成: {clip_id}")
@@ -470,7 +582,7 @@ def render_video_segment(
     writer = None
     try:
         # 1. 背景视频
-        bg_video_path = os.path.abspath(f"{bgclips_path}/bg.mp4")
+        bg_video_path = resolve_render_asset(f"{bgclips_path}/bg.mp4")
         if not os.path.exists(bg_video_path):
             raise FileNotFoundError(f"背景视频不存在: {bg_video_path}")
         bg_reader = VideoFrameReader(bg_video_path, av1_decoder=ctx.av1_decoder)
@@ -513,7 +625,8 @@ def render_video_segment(
         # 5. 合成器（main 3 层模式）
         compositor = FrameCompositor(
             "main", placeholder_bg, darkness, ctx.resolution,
-            overlay_image, video_pos,
+            overlay_image, video_pos, reuse_frames=True,
+            host_inputs=os.environ.get('QUAD_HOST_INPUTS', '0') == '1',
         )
 
         # 6. FFmpeg 写入器
@@ -521,6 +634,7 @@ def render_video_segment(
             output_path, ctx.resolution[0], ctx.resolution[1],
             ctx.fps, ctx.codec, ctx.bitrate,
             audio_path, audio_start, duration, fade_in, fade_out, volume_adjust_db,
+            preset=ctx.preset,
         )
 
         # 7. 流水线渲染（解码线程 → 当前渲染线程合成 → 编码线程）
@@ -567,17 +681,19 @@ def render_video_segment(
                 last_chart_frame = resize_host(chart_frame, target_video_size)
             return last_chart_frame
 
+        composition_cache = _FrameCompositionCache(
+            compositor, enabled=(bg_pump.step <= 0.5 and chart_pump.step <= 0.5
+                                 and QuadAccel.quad_backend() != 'cpu'))
+
         def _composite(idx, frames):
-            bg_frame, chart_frame = frames
-            compositor.update_bg(bg_frame)
-            out_frame = compositor.composite(chart_frame)
+            out_frame = composition_cache.composite(frames)
             return _apply_fade(out_frame, idx, total_frames, fade_in_frames, fade_out_frames)
 
         stats = _run_frame_pipeline(
             total_frames,
             [(_decode_bg, "decode_bg"), (_decode_chart, "decode_chart")],
             _composite, writer.write_frame,
-            progress_callback, f"{song_name}-{level_label}",
+            progress_callback, f"{song_name}-{level_label}", abort_fn=writer.discard,
         )
         if total_frames > 0:
             n = max(stats['frames'], 1)
@@ -586,6 +702,7 @@ def render_video_segment(
                   f"解码 bg {sm['decode_bg'] / n:.2f} / chart {sm['decode_chart'] / n:.2f} / "
                   f"合成 {sm['composite'] / n:.2f} / 编码 {sm['encode'] / n:.2f} ms/帧")
 
+        compositor.print_profile(stats['frames'])
         writer.close()
         bg_reader.close()
         video_reader.close()
@@ -659,16 +776,19 @@ def render_all_clips(
         probed_sources = []   # [(fps, basename)]：探测成功的每一条都参与决策
         for cfg in (video_configs.get('main', []) or []):
             vpath = cfg.get('video') or ''
-            if not (vpath and os.path.exists(vpath)):
+            if not vpath:
                 continue
             try:
-                cap = cv2.VideoCapture(vpath)
+                resolved_path = resolve_clip_video_path(cfg)
+                cap = cv2.VideoCapture(resolved_path)
                 try:
                     probed = cap.get(cv2.CAP_PROP_FPS)
                 finally:
                     cap.release()
                 if probed and 1 < probed <= 120:
-                    probed_sources.append((float(probed), os.path.basename(vpath)))
+                    probed_sources.append((float(probed), os.path.basename(resolved_path)))
+            except MissingClipInputError:
+                continue
             except Exception as e:
                 print(f"[QuadRenderer] 源帧率探测失败（{os.path.basename(vpath)}）: {e}")
                 continue
@@ -695,7 +815,8 @@ def render_all_clips(
     # 实探结果，只有整台机器一个硬编都没有时才会落到 libx264，那时两条路都只能软编。
     ctx = RenderContext(resolution, video_fps, bitrate,
                         codec=resolve_encoder(encoder_param), style_config=style_configs,
-                        av1_decoder=encoder_param.get('av1_decoder', 'auto'))
+                        av1_decoder=encoder_param.get('av1_decoder', 'auto'),
+                        preset=encoder_param.get('preset'))
 
     intro_configs = video_configs.get('intro', []) or []
     main_configs = video_configs.get('main', []) or []
@@ -712,17 +833,8 @@ def render_all_clips(
     total_clips = len(intro_configs) + len(main_configs) + len(ending_configs)
 
     os.makedirs(video_output_path, exist_ok=True)
-    # 清理陈旧的临时产物（FFmpegWriter 异常退出时保留的 .quadtmp）。
-    # 只删 30 分钟以前的：并发渲染（另一脚本线程）可能正持有新 tmp，不能误删。
-    now_ts = time.time()
-    for stale in os.listdir(video_output_path):
-        if stale.endswith('.quadtmp'):
-            p = os.path.join(video_output_path, stale)
-            try:
-                if now_ts - os.path.getmtime(p) > 1800:
-                    os.remove(p)
-            except OSError:
-                pass
+    # 与 Writer 共用暂存命名及所有权规则：只回收过期且不再被本进程持有的文件。
+    FFmpegWriter.cleanup_stale_outputs(video_output_path)
     clip_idx = 0
     skipped = 0   # 因「文件已存在且未勾选强制重渲」而跳过的片段数
     # 缺素材的段：带着原因失败、其余照跑（判据与文案都来自标准路的 resolve_*）
@@ -741,15 +853,24 @@ def render_all_clips(
     clip_sigs: dict = {}
     _ci = 0
     _sig_offset = 0.0   # 与渲染循环同一个 bg 累计口径（intro→main→ending）
-    for _cfgs in (intro_configs, main_configs, ending_configs):
+    for _cfgs, _kind in ((intro_configs, 'info'), (main_configs, 'video'),
+                         (ending_configs, 'info')):
         for _c in _cfgs:
             # bg_offset 决定这段背景从循环的哪一秒起播。前序片段时长一变（不换序、
             # 不改本段参数），本段指纹也必须跟着变，否则会复用一段背景起点错误的旧产物。
             clip_sigs[f"{_ci}_{_c['id']}.mp4"] = clip_render_signature(
-                _c, bg_offset=_sig_offset)
+                _c, bg_offset=_sig_offset, segment_type=_kind)
             _sig_offset += float(_c.get('duration', 0) or 0)
             _ci += 1
-    kept_signatures: dict = {}
+    kept_signatures: dict = {
+        name: ((_manifest or {}).get('clips') or {}).get(name, LEGACY_SIGNATURE)
+        for name in clip_sigs
+        if clip_is_fresh(os.path.join(video_output_path, name),
+                         force_render=force_render, global_sig=global_sig,
+                         manifest=_manifest, clip_sigs=clip_sigs)
+    }
+    write_render_manifest(video_output_path, global_sig, dict(kept_signatures),
+                          expected_clips=clip_sigs)
 
     def _keep_and_flush(output_file: str, reused: bool):
         """记下这段的指纹并落盘。逐段写而不等整场结束：取消或中途失败时，
@@ -760,7 +881,8 @@ def render_all_clips(
                 name, LEGACY_SIGNATURE)
         else:
             kept_signatures[name] = clip_sigs.get(name, LEGACY_SIGNATURE)
-        write_render_manifest(video_output_path, global_sig, dict(kept_signatures))
+        write_render_manifest(video_output_path, global_sig, dict(kept_signatures),
+                              expected_clips=clip_sigs)
 
     def make_cb(clip_name):
         if progress_callback is None:

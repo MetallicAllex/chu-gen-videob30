@@ -38,6 +38,7 @@ QuadAccel.py - Quadrants GPU 合成计算核心
 # pyright: reportPossiblyUnboundVariable=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 import os
+import time
 from typing import Optional, Tuple
 
 import cv2
@@ -467,25 +468,23 @@ if QUAD_AVAILABLE:
         kernel 内反序读取通道，输出仍为 RGB——与 FFmpegWriter 的 rgb24 输入一致。
         """
         for i, j in qd.ndrange(out_h, out_w):
-            # Layer 1: 背景（加性亮度偏移）
-            r = qd.cast(bg_video[i, j, 2], qd.f32) + bg_brightness
-            g = qd.cast(bg_video[i, j, 1], qd.f32) + bg_brightness
-            b = qd.cast(bg_video[i, j, 0], qd.f32) + bg_brightness
-
-            # Layer 2: 成绩板（标准 alpha 混合，全幅）
-            sa = overlay_mask[i, j]
-            inv_sa = 1.0 - sa
-            r = r * inv_sa + qd.cast(overlay_image[i, j, 2], qd.f32) * sa
-            g = g * inv_sa + qd.cast(overlay_image[i, j, 1], qd.f32) * sa
-            b = b * inv_sa + qd.cast(overlay_image[i, j, 0], qd.f32) * sa
-
-            # Layer 3: 谱面视频（按位置硬覆盖，忽略其自身 alpha）
+            # 谱面硬覆盖区域不读取和混合下层像素。
             ci = i - chart_y
             cj = j - chart_x
+            r, g, b = 0.0, 0.0, 0.0
             if ci >= 0 and ci < chart_h and cj >= 0 and cj < chart_w:
                 r = qd.cast(chart_video[ci, cj, 2], qd.f32)
                 g = qd.cast(chart_video[ci, cj, 1], qd.f32)
                 b = qd.cast(chart_video[ci, cj, 0], qd.f32)
+            else:
+                r = qd.cast(bg_video[i, j, 2], qd.f32) + bg_brightness
+                g = qd.cast(bg_video[i, j, 1], qd.f32) + bg_brightness
+                b = qd.cast(bg_video[i, j, 0], qd.f32) + bg_brightness
+                sa = overlay_mask[i, j]
+                inv_sa = 1.0 - sa
+                r = r * inv_sa + qd.cast(overlay_image[i, j, 2], qd.f32) * sa
+                g = g * inv_sa + qd.cast(overlay_image[i, j, 1], qd.f32) * sa
+                b = b * inv_sa + qd.cast(overlay_image[i, j, 0], qd.f32) * sa
 
             out[i, j, 0] = qd.cast(qd.min(qd.max(r, 0.0), 255.0), qd.u8)
             out[i, j, 1] = qd.cast(qd.min(qd.max(g, 0.0), 255.0), qd.u8)
@@ -641,8 +640,9 @@ class FrameCompositor:
     - main: 背景(+亮度) → 成绩板(alpha) → 谱面视频(硬覆盖)
 
     性能要点（相对 Taichi 版的改进）：静态叠加层（成绩板/底板）作为设备缓冲
-    **每片段只上传一次**；动态层（背景帧、谱面帧）每帧 from_numpy 进复用的设备
-    缓冲；输出每帧 to_numpy() 下载（返回独立 host 数组，可安全跨帧持有）。
+    **每片段只上传一次**；reuse_frames=True 时，同一输入帧对象复用设备缓冲，
+    调用方必须保证不原地修改输入。默认关闭以支持可变数组；输出每帧返回独立 host 数组。
+    CPU 后端直接写入独立 host 输出，省掉 to_numpy 的中转拷贝；GPU 保持设备缓冲读回。
 
     生命周期（重要）：设备缓冲全部来自类级 _BUF_POOL，跨实例复用——因此实例
     必须**串行**使用（渲染流程天然满足）；叠加层/谱面内容变化时用 from_numpy
@@ -661,11 +661,21 @@ class FrameCompositor:
         score_layer: Optional[np.ndarray] = None,   # main: 成绩板 RGBA (H, W, 4)
         chart_video_pos: tuple = (0, 0),            # main: 谱面视频位置 (x, y)
         overlay_image: Optional[np.ndarray] = None,  # info: 静态叠加层 RGBA，可选
+        reuse_frames: bool = False,         # 仅当输入帧不会原地修改时启用
+        host_inputs: bool = False,          # 显式启用 host 数组作为动态 kernel 输入
     ):
         if not is_available():
             raise RuntimeError("Quadrants 未初始化")
 
         self.mode = mode
+        self._reuse_frames = reuse_frames
+        self._host_inputs = host_inputs
+        # CPU kernel 可直接写独立 host 数组，省掉设备输出缓冲的二次拷贝。
+        self._direct_host_output = quad_backend() == 'cpu'
+        # 同步仅用于诊断；默认路径不增加设备同步。
+        self._profile_enabled = os.environ.get('QUAD_PROFILE', '0') == '1'
+        self._profile_ms = {}
+        self._profile_counts = {}
         self.out_w, self.out_h = int(output_size[0]), int(output_size[1])
         # 0~1 系数 → 0~255 加性偏移（与 Taichi fast kernel 语义一致）
         self.bg_brightness = float(bg_brightness * 255.0)
@@ -693,12 +703,18 @@ class FrameCompositor:
         self._bg_tensor = _pooled_tensor(qd.u8, (self.out_h, self.out_w, 3), "bg")
         self._out_nd = self._out_tensor._unwrap()
         self._bg_nd = self._bg_tensor._unwrap()
+        self._last_bg_source = None
+        self._last_chart_source = None
 
         bg_u8 = self._prepare_bg(bg_video)
-        self._bg_nd.from_numpy(bg_u8)
+        self._bg_host = bg_u8 if self._host_inputs else None
+        if not self._host_inputs:
+            self._bg_nd.from_numpy(bg_u8)
+        self._last_bg_source = bg_video
 
         # ---- 谱面缓冲（main，懒创建：尺寸随源视频而变）----
         self._chart_nd = None
+        self._chart_host = None
         self._chart_shape = None
 
         if mode == "main":
@@ -725,6 +741,25 @@ class FrameCompositor:
                 self._overlay_rgb_nd = None
                 self._overlay_mask_nd = None
 
+    def _profile_call(self, stage, fn, *args):
+        if not self._profile_enabled:
+            return fn(*args)
+        qd.sync()
+        started = time.perf_counter()
+        result = fn(*args)
+        qd.sync()
+        self._profile_ms[stage] = self._profile_ms.get(stage, 0.0) + (time.perf_counter() - started) * 1000.0
+        self._profile_counts[stage] = self._profile_counts.get(stage, 0) + 1
+        return result
+
+    def print_profile(self, frames):
+        """同步诊断值按输出帧数归一化，不能当作正常运行吞吐。"""
+        if self._profile_enabled:
+            n = max(frames, 1)
+            parts = [f'{stage}={elapsed / n:.3f}ms/frame({self._profile_counts[stage]} calls)'
+                     for stage, elapsed in self._profile_ms.items()]
+            print('[QuadProfile] synchronized | ' + ' | '.join(parts))
+
     # ---- host 端预处理 ----
 
     def _prepare_bg(self, bg_frame: np.ndarray) -> np.ndarray:
@@ -750,8 +785,14 @@ class FrameCompositor:
 
     def update_bg(self, bg_frame: np.ndarray):
         """更新背景帧（所有模式通用）。bg_frame 应已是输出尺寸。"""
-        bg_u8 = self._prepare_bg(bg_frame)
-        self._bg_nd.from_numpy(bg_u8)
+        if self._reuse_frames and bg_frame is self._last_bg_source:
+            return
+        bg_u8 = self._profile_call('prepare_bg', self._prepare_bg, bg_frame)
+        if self._host_inputs:
+            self._bg_host = bg_u8
+        else:
+            self._profile_call('upload_bg', self._bg_nd.from_numpy, bg_u8)
+        self._last_bg_source = bg_frame
 
     def _overlay_bufs(self):
         """取叠加层的两路设备缓冲；没建立就直接报错。
@@ -802,47 +843,73 @@ class FrameCompositor:
             return self._composite_main(chart_frame)
         return self._composite_info()
 
+    def _output_buffer(self):
+        # 每帧独占；编码线程消费期间不会被后续帧覆盖。
+        if self._direct_host_output:
+            return np.empty((self.out_h, self.out_w, 3), dtype=np.uint8)
+        return self._out_nd
+
+    def _finish_output(self, output):
+        if self._direct_host_output:
+            # 外部数组写入完成后才交给编码线程。
+            self._profile_call('output_sync', qd.sync)
+            return output
+        return self._profile_call('readback', output.to_numpy)
+
     def _composite_main(self, chart_frame: Optional[np.ndarray]) -> np.ndarray:
         if chart_frame is None:
             raise ValueError("main 模式需要 chart_frame 参数")
-        chart_u8 = np.ascontiguousarray(chart_frame[:, :, :3], dtype=np.uint8)
-        chart_h, chart_w = chart_u8.shape[:2]
-        chart_nd = self._ensure_chart_buf(chart_u8)
-        chart_nd.from_numpy(chart_u8)
+        chart_shape = (*chart_frame.shape[:2], 3)
+        if (not self._reuse_frames or chart_frame is not self._last_chart_source
+                or self._chart_shape != chart_shape):
+            chart_u8 = np.ascontiguousarray(chart_frame[:, :, :3], dtype=np.uint8)
+            if self._host_inputs:
+                self._chart_host = chart_u8
+                self._chart_shape = chart_shape
+                chart_nd = self._chart_host
+            else:
+                chart_nd = self._ensure_chart_buf(chart_u8)
+                self._profile_call('upload_chart', chart_nd.from_numpy, chart_u8)
+            self._last_chart_source = chart_frame
+        else:
+            chart_nd = self._chart_host if self._host_inputs else self._chart_nd
+        chart_h, chart_w = chart_frame.shape[:2]
 
         ov_rgb, ov_mask = self._overlay_bufs()
-        _three_layer_fast_kernel(
-            self._bg_nd,
+        output = self._output_buffer()
+        self._profile_call('kernel', _three_layer_fast_kernel,
+            self._bg_host if self._host_inputs else self._bg_nd,
             ov_rgb,
             ov_mask,
             chart_nd,
-            self._out_nd,
+            output,
             self.bg_brightness,
             self.chart_x, self.chart_y,
             chart_w, chart_h,
             self.out_h, self.out_w,
         )
-        return self._out_nd.to_numpy()
+        return self._finish_output(output)
 
     def _composite_info(self) -> np.ndarray:
+        output = self._output_buffer()
         if self.has_overlay:
             ov_rgb, ov_mask = self._overlay_bufs()
-            _two_layer_composite_withoverlay_fast_kernel(
-                self._bg_nd,
+            self._profile_call('kernel', _two_layer_composite_withoverlay_fast_kernel,
+                self._bg_host if self._host_inputs else self._bg_nd,
                 ov_rgb,
                 ov_mask,
                 self.bg_brightness,
                 self.out_h, self.out_w,
-                self._out_nd,
+                output,
             )
         else:
-            _two_layer_composite_bgonly_fast_kernel(
-                self._bg_nd,
+            self._profile_call('kernel', _two_layer_composite_bgonly_fast_kernel,
+                self._bg_host if self._host_inputs else self._bg_nd,
                 self.bg_brightness,
                 self.out_h, self.out_w,
-                self._out_nd,
+                output,
             )
-        return self._out_nd.to_numpy()
+        return self._finish_output(output)
 
 
 # ============================================================================

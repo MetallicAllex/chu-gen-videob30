@@ -46,28 +46,27 @@ if (!argv.output || !argv.videos) {
 async function concatenateVideos(output, videoListFile, transitionName, transitionDuration) {
     try {
         const fileContent = fs.readFileSync(videoListFile, 'utf8')
-        console.log('Raw file content:', fileContent)
+        const listDir = path.dirname(path.resolve(videoListFile))
+
+        function parseListLine(raw) {
+            const line = raw.trim()
+            if (!line || line.startsWith('#')) return null
+            const match = line.match(/^file\s+(?:'((?:\\.|[^'])*)'|"((?:\\.|[^"])*)"|(.+))$/)
+            if (!match) return null
+            const quoted = match[1] !== undefined ? match[1]
+                : (match[2] !== undefined ? match[2] : match[3])
+            const unescaped = quoted.trim().replace(/\\'/g, "'").replace(/\\\\/g, '\\')
+            return path.isAbsolute(unescaped) ? unescaped : path.resolve(listDir, unescaped)
+        }
 
         const videoList = fileContent
-            .split('\n')
-            .filter(line => line.trim())
-            .map(line => {
-                console.log('Processing line:', line)
-                const match = line.trim().match(/^file\s+'\.\/(.+)'$/)
-                console.log('Match result:', match)
-                const result = match ? match[1] : line.trim()
-                console.log('Processed result:', result)
-                return result
-            })
-            .filter(path => path)
-
-        console.log('Final videoList:', videoList)
+            .split(/\r?\n/)
+            .map(parseListLine)
+            .filter(Boolean)
 
         if (videoList.length === 0) {
             throw new Error('No videos found in the list file')
         }
-
-        console.log('Processing videos:', videoList)
 
         // 执行视频拼接
         await concat({

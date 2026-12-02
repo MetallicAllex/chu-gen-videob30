@@ -1,8 +1,36 @@
 import streamlit as st
-import os, shutil, time
+import os, shutil, time, tempfile
 from utils.PathUtils import *
 from utils.ImageUtils import generate_single_image, VERSION_PANEL_IMAGE_NAME
 from utils.Variables import root_path, bgclips_path, audios_path, image_root_path, thumbnails_dir
+
+
+def _atomic_replace_bytes(path, data):
+    """同目录短临时文件原子替换，避免上传中断损坏现有资源。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.upload-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def _atomic_restore_file(source, path):
+    """先完整拷贝备份再原子替换，恢复失败时保留当前资源。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.restore-', suffix='.tmp', dir=folder)
+    os.close(fd)
+    try:
+        shutil.copy2(source, tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 # 页面标题
 st.set_page_config(
@@ -343,11 +371,8 @@ if os.path.exists(custom_dir):
                                         try:
                                             # 还原操作：用备份文件替换当前文件
                                             if current_bg_image_path:
-                                                # 删除当前文件
-                                                if os.path.exists(current_bg_image_path):
-                                                    os.remove(current_bg_image_path)
-                                                # 复制备份文件
-                                                shutil.copy2(bg_image_bak_path, current_bg_image_path)
+                                                # 原子恢复备份，失败时保留当前资源
+                                                _atomic_restore_file(bg_image_bak_path, current_bg_image_path)
                                                 st.toast("✅ 图片已还原为原始素材！", icon="✅")
                                                 st.session_state.bg_image_upload_info = None
                                                 st.session_state.pop("bg_image_uploader", None)
@@ -384,9 +409,8 @@ if os.path.exists(custom_dir):
                                                         if os.path.exists(current_bg_image_path) and not has_bg_image_backup:
                                                             shutil.copy2(current_bg_image_path, bg_image_bak_path)
                                                         
-                                                        # 保存新文件
-                                                        with open(current_bg_image_path, "wb") as f:
-                                                            f.write(bg_image_file.getbuffer())
+                                                        # 原子替换新文件，避免写入中断损坏旧资源
+                                                        _atomic_replace_bytes(current_bg_image_path, bg_image_file.getbuffer())
                                                         
                                                         # 存储上传信息
                                                         st.session_state.bg_image_upload_info = {
@@ -480,11 +504,8 @@ if os.path.exists(custom_dir):
                                     try:
                                         # 还原操作：用备份文件替换当前文件
                                         if current_frame_path:
-                                            # 删除当前文件
-                                            if os.path.exists(current_frame_path):
-                                                os.remove(current_frame_path)
-                                            # 复制备份文件
-                                            shutil.copy2(frame_bak_path, current_frame_path)
+                                            # 原子恢复备份，失败时保留当前资源
+                                            _atomic_restore_file(frame_bak_path, current_frame_path)
                                             st.toast(f"✅ {frame_levels[selected_level]} 边框已还原为原始素材！", icon="✅")
                                             st.session_state[frame_state_key] = None
                                             st.session_state.pop(f"frame_uploader_{selected_level}", None)
@@ -522,9 +543,8 @@ if os.path.exists(custom_dir):
                                                     if os.path.exists(current_frame_path) and not has_frame_backup:
                                                         shutil.copy2(current_frame_path, frame_bak_path)
                                                     
-                                                    # 保存新文件
-                                                    with open(current_frame_path, "wb") as f:
-                                                        f.write(frame_file.getbuffer())
+                                                    # 原子替换新文件，避免写入中断损坏旧资源
+                                                    _atomic_replace_bytes(current_frame_path, frame_file.getbuffer())
                                                     
                                                     # 存储上传信息
                                                     st.session_state[frame_state_key] = {
@@ -608,11 +628,8 @@ if os.path.exists(custom_dir):
                                 try:
                                     # 还原操作：用备份文件替换当前文件
                                     if current_video_path:
-                                        # 删除当前文件
-                                        if os.path.exists(current_video_path):
-                                            os.remove(current_video_path)
-                                        # 复制备份文件
-                                        shutil.copy2(video_bak_path, current_video_path)
+                                        # 原子恢复备份，失败时保留当前资源
+                                        _atomic_restore_file(video_bak_path, current_video_path)
                                         st.toast("✅ 视频已还原为原始素材！", icon="✅")
                                         st.session_state.video_upload_info = None
                                         st.session_state.pop("bg_video_uploader", None)
@@ -651,9 +668,8 @@ if os.path.exists(custom_dir):
                                                 if os.path.exists(current_video_path) and not has_video_backup:
                                                     shutil.copy2(current_video_path, video_bak_path)
                                                 
-                                                # 保存新文件
-                                                with open(current_video_path, "wb") as f:
-                                                    f.write(video_file.getbuffer())
+                                                # 原子替换新文件，避免写入中断损坏旧资源
+                                                _atomic_replace_bytes(current_video_path, video_file.getbuffer())
                                                 
                                                 # 存储上传信息
                                                 st.session_state.video_upload_info = {
@@ -728,11 +744,8 @@ if os.path.exists(custom_dir):
                                 try:
                                     # 还原操作
                                     if current_audio_path:
-                                        # 删除当前文件
-                                        if os.path.exists(current_audio_path):
-                                            os.remove(current_audio_path)
-                                        # 复制备份文件
-                                        shutil.copy2(audio_bak_path, current_audio_path)
+                                        # 原子恢复备份，失败时保留当前资源
+                                        _atomic_restore_file(audio_bak_path, current_audio_path)
                                         st.toast("✅ 音频已还原为原始素材！", icon="✅")
                                         st.session_state.audio_upload_info = None
                                         st.session_state.pop("bgm_audio_uploader", None)
@@ -771,9 +784,8 @@ if os.path.exists(custom_dir):
                                                 if os.path.exists(current_audio_path) and not has_audio_backup:
                                                     shutil.copy2(current_audio_path, audio_bak_path)
                                                 
-                                                # 保存新文件
-                                                with open(current_audio_path, "wb") as f:
-                                                    f.write(audio_file.getbuffer())
+                                                # 原子替换新文件，避免写入中断损坏旧资源
+                                                _atomic_replace_bytes(current_audio_path, audio_file.getbuffer())
                                                 
                                                 # 存储上传信息
                                                 st.session_state.audio_upload_info = {
@@ -1066,7 +1078,9 @@ if os.path.exists(current_paths['custom_style']):
             "rating": "Rating",
             "score": "得分",
             "number": "序号",
-            "prefix": "前缀（角标）"
+            "prefix": "前缀（角标）",
+            "badgeWidth": "徽章宽度",
+            "badgeHeight": "徽章高度"
         }
         
         size_data = custom_data['size']
@@ -1101,7 +1115,8 @@ if os.path.exists(current_paths['custom_style']):
 
     with col2:
         if st.button("清除配置数据", icon="🔄", width='stretch', help="将删除您的 customization.json 文件"):
-            os.remove(current_paths['custom_style'])
+            if os.path.exists(current_paths['custom_style']):
+                os.remove(current_paths['custom_style'])
             # 重置模式标记，避免下次进入仍停留在"自定义"状态
             st.session_state.preset_style = "default"
             st.toast("样式配置文件已删除，正在重载页面", icon="❗")

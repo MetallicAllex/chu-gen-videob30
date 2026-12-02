@@ -10,12 +10,12 @@
                 "next": [1756, 1018]
             },
             "score": [706, 958],
-            "rating": [1216, 980],
-            "combo": [424, 971],
-            "chain": [423, 1015],
+            "rating": [1216, 986],
+            "combo": [428, 975],
+            "chain": [428, 1016],
             "title": [234, 876],
             "artist": [234, 940],
-            "bestNum": [245, 1017],
+            "bestNum": [252, 1014],
             "playCount": {
                 "base": [1170, 840],
                 "text": [1350, 862]
@@ -79,7 +79,9 @@
         "title": 48,
         "artist": 36,
         "bestNum": 28,
-        "playCount": 24
+        "playCount": 24,
+        "badgeWidth": 232,
+        "badgeHeight": 38
     },
     "color": {
         "level": {

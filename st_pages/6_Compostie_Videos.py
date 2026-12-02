@@ -1,11 +1,11 @@
 import streamlit as st
 from datetime import datetime
 from utils.PathUtils import *
-import time, traceback
+import time, traceback, copy
 from utils.ImageUtils import render_all_images
 from utils.Variables import (ENCODER_BY_CODEC, XFADE_TRANSITIONS,
                              XFADE_DIRECTION_FAMILIES, XFADE_TRANSITION_GROUPS,
-                             XFADE_TRANSITION_LABELS, encoder_choices)
+                             XFADE_TRANSITION_LABELS, encoder_choices, ENCODER_PRESETS)
 from utils.PageUtils import get_ffmpeg_version
 
 from utils.Quadrants.SafeRender import (RENDER_STATUS, submit_render,
@@ -175,6 +175,8 @@ def video_settings_widget(config, config_file_path):
     """视频参数设置组件"""
     styles = load_config(config_file_path)
     position = styles['position']['video']
+    # 在修改前保存原始状态的深拷贝；保存失败时回滚，避免内存状态与磁盘不一致。
+    original_styles = copy.deepcopy(styles)
     with st.expander("视频画面参数", icon="📺"):
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -211,6 +213,10 @@ def video_settings_widget(config, config_file_path):
                 time.sleep(3)
                 st.rerun()
             except Exception as e:
+                # 保存失败：回滚到进入页面时的原始状态，避免内存里留着半提交的修改。
+                styles.clear()
+                styles.update(original_styles)
+                position = styles['position']['video']
                 st.toast(f"保存失败：{str(e)}", icon="❌")
                 st.error(traceback.format_exc())
 
@@ -235,7 +241,7 @@ trans_params = {
 
 with st.container(border=True):
     st.subheader("渲染设置")
-    st.info("下列选项中，除【强制覆盖】外，其余选项不会影响已生成片段。", icon="ℹ️")
+    st.info("默认复用有效片段；画面、编码器、码率或编码预设变化时会重新生成受影响的片段。【强制覆盖】会重新生成全部片段。", icon="ℹ️")
     st.markdown("**渲染任务**")
     encoder_param = {
         "hwaccel": False,
@@ -297,6 +303,14 @@ with st.container(border=True):
         # 这个键的历史含义是「硬件加速」，但 resolve_encoder 用它表示"用户明确点名了
         # 编码器"——软件档也必须为 True，否则点名的 libx264 会被自动探测覆盖。
         encoder_param["hwaccel"] = bool(chosen_codec)
+        _presets = ENCODER_PRESETS.get(chosen_codec, ()) if chosen_codec is not None else ()
+        _preset_choice = st.selectbox(
+            "编码速度预设", ["保持默认", *_presets],
+            disabled=button_disable_stat or not _presets,
+            key=f"render_encoder_preset_{chosen_codec or 'auto'}",
+            help="先选择具体编码器可调整预设。较快预设通常节省时间，但相同码率下画质可能下降；保持默认沿用现有配置。修改预设会重新生成受影响的片段。")
+        if _preset_choice != "保持默认":
+            encoder_param["preset"] = _preset_choice
 
     with display_col2:
         res_presets = {
@@ -306,8 +320,12 @@ with st.container(border=True):
             "2K (2560 × 1440)": (2560, 1440),
             "4K (3840 × 2160)": (3840, 2160)
         }
+        _res_options = list(res_presets.values())
+        _current_res = tuple(_video_res)
+        _res_index = (_res_options.index(_current_res) if _current_res in _res_options
+                      else _res_options.index((1920, 1080)))
         selected_preset_res = st.selectbox("生成清晰度", list(res_presets.keys()),
-                                           list(res_presets.values()).index(tuple(_video_res)), 
+                                           _res_index,
                                            help="不支持自定义分辨率，这会导致排版错位")
         v_res_width, v_res_height = res_presets[selected_preset_res]
         encoder_param["resolution"] = res_presets[selected_preset_res]

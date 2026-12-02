@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from io import BytesIO
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError
-import os, re, tempfile, unicodedata, math
+import os, re, tempfile, unicodedata, math, threading
 
 
 # ============================================================================
@@ -27,6 +27,7 @@ _emoji_cache: dict = {}
 
 # 失败的 emoji 记录：避免反复尝试
 _failed_emojis: set = set()
+_emoji_cache_lock = threading.RLock()
 
 
 def _get_bootcdn_source():
@@ -55,22 +56,20 @@ def _get_bootcdn_source():
         def get_emoji(self, emoji: str) -> Optional[BytesIO]:
             """获取 emoji 图片，失败时返回 None（留空）"""
             global _emoji_cache, _failed_emojis
-            
-            # 检查是否已经失败过
-            if emoji in _failed_emojis:
-                return None
-            
-            # 检查缓存（返回新的 BytesIO 副本）
-            if emoji in _emoji_cache:
-                return BytesIO(_emoji_cache[emoji])
-            
+
+            with _emoji_cache_lock:
+                if emoji in _failed_emojis:
+                    return None
+                if emoji in _emoji_cache:
+                    return BytesIO(_emoji_cache[emoji])
+
             # 将 emoji 转换为 Unicode 码点（小写）
             codepoint = '-'.join(f'{ord(c):x}' for c in emoji)
             url = f'{self.BASE_URL}{codepoint}.png'
-            
+
             try:
                 req = Request(
-                    url, 
+                    url,
                     headers={
                         'User-Agent': 'Mozilla/5.0',
                         'Accept': 'image/png,*/*'
@@ -78,13 +77,13 @@ def _get_bootcdn_source():
                 )
                 with urlopen(req, timeout=10) as response:
                     data = response.read()
-                    # 缓存原始字节数据（不是 BytesIO）
-                    _emoji_cache[emoji] = data
+                    with _emoji_cache_lock:
+                        _emoji_cache[emoji] = data
                     return BytesIO(data)
-                    
+
             except Exception as e:
-                # 记录失败，避免反复尝试
-                _failed_emojis.add(emoji)
+                with _emoji_cache_lock:
+                    _failed_emojis.add(emoji)
                 _logger.warning(f"Failed to fetch emoji '{emoji}' from BootCDN: {e}")
                 return None
         
@@ -98,13 +97,15 @@ def _get_bootcdn_source():
 def _clear_emoji_cache():
     """清除 emoji 缓存（用于测试或内存释放）"""
     global _emoji_cache, _failed_emojis
-    _emoji_cache.clear()
-    _failed_emojis.clear()
+    with _emoji_cache_lock:
+        _emoji_cache.clear()
+        _failed_emojis.clear()
 
 
 def get_failed_emojis() -> set:
     """当前进程内下载失败的 emoji，供上层在界面上如实提示（不触发重试）。"""
-    return set(_failed_emojis)
+    with _emoji_cache_lock:
+        return set(_failed_emojis)
 
 
 # ============================================================================

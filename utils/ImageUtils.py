@@ -82,8 +82,6 @@ VERSION_PANEL_VALUE_Y = 1008
 # 三列时数值/三角再小一档：带上 ▲/▼ 后一列宽度只剩 128px，原 42/26 会挤在一起
 VERSION_PANEL_VALUE_SIZE_3COL = 36
 VERSION_PANEL_MARKER_SIZE_3COL = 22
-# 单版本（无选择列）的数值仍读模板 position，渲染时同步上移
-CONSTANT_VALUE_OFFSET_Y = -10
 VERSION_LOGO_DIR = f"{image_root_path}/Base/content/versions"
 VERSION_LOGO_FILES = {"CN": "cn.png", "JP": "jp.png", "INT": "int.png"}
 # 面板角标文案：logo 只画图案，哪一服靠这行小字点明
@@ -93,6 +91,7 @@ SERVER_TAGS = {"CN": "国服", "JP": "日服", "INT": "国际服"}
 # 换回旧底图时要一并撤掉。
 SCORE_NUMBER_OFFSET = (-10, -7)
 RATING_NUMBER_OFFSET = (-2, -14)
+
 
 # 文字/整图渲染指纹：目录存在、文件非空都不能证明图是最新的。
 # 改文本、改样式、换底图都要让对应产物失效；版本号用于以后合并逻辑变化时整体作废。
@@ -134,10 +133,8 @@ def LevelLoader(level: float, level_next: float = 0.0):
     __lv = str(lv)
     # 不再复写形参 level：它声明是 float，被改成字符串后既自相矛盾（78 行把它当
     # 文本传给 TextDraw），也丢掉了"传进来的等级"这个原始值。
-    if '.' in __lv:
-        level_str, decimai = __lv.split('.')
-    else:
-        level_str, decimai = __lv, '0'
+    level_str, _, decimal_part = __lv.partition('.')
+    decimai = decimal_part[:1] if decimal_part[:1].isdigit() else '0'
     level_number_img = Image.new('RGBA', (108, 88), (0, 0, 0, 0))
     
     # 绘制数字
@@ -431,7 +428,7 @@ def _init_level_text(difficulty_name, old_const, new_const,
     values = [positive_constant(levels.get(key)) for key in version_columns]
     if (merge_equal and len(version_columns) >= 2
             and all(value is not None for value in values)
-            and len({round(value, 1) for value in values}) == 1):
+            and len({round(value, 1) for value in values if value is not None}) == 1):
         return f"{difficulty_name}[{values[0]:.1f}]"
 
     base = values[0] if values else None
@@ -467,7 +464,7 @@ def _init_rating_text(record_rating, score, old_const, new_const,
     consts = [positive_constant(levels.get(key)) for key in version_columns]
     if (merge_equal and len(version_columns) >= 2
             and all(value is not None for value in consts)
-            and len({round(value, 1) for value in consts}) == 1):
+            and len({round(value, 1) for value in consts if value is not None}) == 1):
         return f"{base_rating:.2f}"
 
     parts = []
@@ -622,6 +619,46 @@ def ChainStatusLoader(chain_status: str = ""):
         raise ValueError(f"未知的 Chain 类型: {chain_status!r}（可选：''、fullchain、fullchain2）")
     with Image.open(f"{combo_img_path}/{badge}.png") as _chainStatus:
         return _chainStatus.copy()
+
+
+def _paste_badge_fitted(canvas: Image.Image, badge: Image.Image,
+                        anchor: tuple, target_size: tuple) -> Image.Image:
+    """把徽章的实心边框缩到 target_size，贴到 anchor（目标框左上角）。
+
+    五个状态素材的透明边/柔光范围各不相同（金色条 238×35、蓝框 266×40），
+    按 alpha 外框缩放会让金色条显小、13/22 外侧烤的白晕又像留白。这里用
+    「低亮或高饱和」筛出实心边框做缩放基准，并清掉框外的低饱和亮色（白晕）；
+    柔光保留在框外。target_size 与 anchor 均来自 customization.json。
+    """
+    image = badge.convert('RGBA')
+    arr = np.array(image).astype(np.int32)
+    r, g, b, alpha = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    sat = (mx - mn) / np.maximum(mx, 1)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    frame = (alpha >= 128) & ((sat > 0.45) | (lum < 110))
+    ys, xs = np.nonzero(frame)
+    if not len(xs):
+        return canvas
+    left, top = int(xs.min()), int(ys.min())
+    right, bottom = int(xs.max()) + 1, int(ys.max()) + 1
+
+    pale = (mx - mn < 40) & (lum > 200)
+    outside = np.ones(alpha.shape, dtype=bool)
+    outside[top:bottom, left:right] = False
+    arr[..., 3] = np.where(outside & pale, 0, arr[..., 3])
+    image = Image.fromarray(arr.astype(np.uint8))
+
+    scale_x = target_size[0] / (right - left)
+    scale_y = target_size[1] / (bottom - top)
+    image = image.resize(
+        (max(1, round(image.width * scale_x)), max(1, round(image.height * scale_y))),
+        Resampling.LANCZOS,
+    )
+    pos = (round(anchor[0] - left * scale_x), round(anchor[1] - top * scale_y))
+    canvas.alpha_composite(image, pos)
+    return canvas
 
 
 def TextDraw(image, text: str = "", pos: tuple = (0, 0), offset: tuple = (0, 0),
@@ -782,7 +819,7 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                 
                 # 边框
                 # frame_pos = (65, 32)
-                frame_pos = position['frame']
+                frame_pos = tuple(position['frame'])
                 frame = FrameLoader(record_detail['level_index'])
                 # 确保frame是RGBA模式
                 if frame.mode != 'RGBA':
@@ -791,7 +828,7 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                 
                 # 等级
                 # level_pos = (100, 884) # x 坐标 + 4（发现已偏移 4px）
-                level_pos = position['level']['integer']
+                level_pos = tuple(position['level']['integer'])
                 badge_level = level_value
                 if version_columns:
                     base_constant = positive_constant((version_levels or {}).get(version_columns[0]))
@@ -812,54 +849,14 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                         badge_delta=badge_delta,
                     )
                 else:
-                    # 模板坐标 (1562/1756, 1018)，渲染时叠定数块上移量
-                    cur_pos = (position['level']['current'][0],
-                               position['level']['current'][1] + CONSTANT_VALUE_OFFSET_Y)
-                    next_pos = (position['level']['next'][0],
-                                position['level']['next'][1] + CONSTANT_VALUE_OFFSET_Y)
-                    cur_color = color['level']['current']
-                    next_color = color['level']['next']
-                    cur_next_size = size['level']
-                    cur_next_align = align['level']
-
-                    # 底板不再烘死 logo：单版本/未选版本时补默认 CN/Mate 两列
-                    logo_centers, logo_column_width = _version_column_layout(2)
-                    logo_target_width = max(1, int(logo_column_width - 24))
-                    for logo_name, center_x in zip(("cn.png", "jp.png"), logo_centers):
-                        logo_path = os.path.join(VERSION_LOGO_DIR, logo_name)
-                        if not is_artifact_valid(logo_path):
-                            continue
-                        with Image.open(logo_path) as source:
-                            logo = source.convert("RGBA")
-                        scale = min(logo_target_width / logo.width,
-                                    VERSION_PANEL_LOGO_MAX_HEIGHT / logo.height)
-                        logo = logo.resize(
-                            (max(1, round(logo.width * scale)),
-                             max(1, round(logo.height * scale))),
-                            Resampling.LANCZOS)
-                        top = VERSION_PANEL_LOGO_CENTER_Y - logo.height // 2
-                        temp_img.alpha_composite(logo, (center_x - logo.width // 2, top))
-
-                    cur_level = level_value
-                    next_level = level_next_value
-                    cur_text = f"{cur_level:.1f}"
-                    if cur_level <= 0.0:
-                        cur_text = "--"
-                    temp_img = TextDraw(temp_img, cur_text, cur_pos,
-                                        font_path=title_font_path,
-                                        font_size=cur_next_size, font_color=cur_color, h_align=cur_next_align)
-
-                    if cur_level <= 0:
-                        next_text = f"{next_level:.1f}"
-                    elif next_level > cur_level:
-                        next_text = f"{next_level:.1f}" + "↑"
-                    elif next_level < cur_level:
-                        next_text = f"{next_level:.1f}" + "↓"
-                    else:
-                        next_text = f"{next_level:.1f}" + "→"
-                    temp_img = TextDraw(temp_img, next_text, next_pos,
-                                        font_path=title_font_path,
-                                        font_size=cur_next_size, font_color=next_color, h_align=cur_next_align)
+                    # 单版本/未选版本：按国服/日服两栏，复用多列的 logo、数值基线与角标样式
+                    temp_img = draw_version_columns(
+                        temp_img, ["CN", "JP"],
+                        {"CN": level_value, "JP": level_next_value},
+                        color['level']['current'], color['level']['next'],
+                        value_font_size=size['level'],
+                        merge_equal=False,
+                    )
                 
                 # 分数
                 # 模板坐标 (706, 958)，再叠 MATE 内框补偿
@@ -879,21 +876,21 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                     rating = rating.convert('RGBA')
                 temp_img.paste(rating, rating_pos, rating)
 
+                # 徽章目标框宽高走 customization.json；旧存档缺键时回退 232×38（槽位外框）
+                badge_size = (int(size.get('badgeWidth') or 232),
+                              int(size.get('badgeHeight') or 38))
+
                 # Combo
                 # combo_pos = (424, 971)
-                combo_pos = position['combo']
-                combo_status = ComboStatusLoader(record_detail['full_combo'], record_detail['score']).resize([243, 40], Resampling.LANCZOS)
-                if combo_status.mode != 'RGBA':
-                    combo_status = combo_status.convert('RGBA')
-                temp_img.paste(combo_status, combo_pos, combo_status)
+                combo_pos = tuple(position['combo'])
+                combo_status = ComboStatusLoader(record_detail['full_combo'], record_detail['score'])
+                temp_img = _paste_badge_fitted(temp_img, combo_status, combo_pos, badge_size)
 
                 # Chain
                 # chain_pos = (423, 1015)
-                chain_pos = position['chain']
-                chain_status = ChainStatusLoader(record_detail['full_chain']).resize([243, 40], Resampling.LANCZOS)
-                if chain_status.mode != 'RGBA':
-                    chain_status = chain_status.convert('RGBA')
-                temp_img.paste(chain_status, chain_pos, chain_status)
+                chain_pos = tuple(position['chain'])
+                chain_status = ChainStatusLoader(record_detail['full_chain'])
+                temp_img = _paste_badge_fitted(temp_img, chain_status, chain_pos, badge_size)
 
                 # 标题
                 # title_pos = (234, 876)
@@ -939,7 +936,7 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                     play_count_base_path = os.path.join(os.getcwd(), f"{image_root_path}/Playcount/PlayCountBase.png")
                     with Image.open(play_count_base_path) as play_count_base:
                         # play_count_base_pos = (1170, 840)
-                        play_count_base_pos = position['playCount']['base']
+                        play_count_base_pos = tuple(position['playCount']['base'])
                         if play_count_base.mode != 'RGBA':
                             play_count_base = play_count_base.convert('RGBA')
                         temp_img.paste(play_count_base, play_count_base_pos, play_count_base)
@@ -1136,11 +1133,11 @@ def generate_single_image(record_detail: dict, style_config: dict, output_path,
                 # ]
                 
                 layers = [
-                    (name_layer, position['title']),
-                    (level_layer, position['level']),
-                    (score_layer, position['score']),
-                    (rating_layer, position['rating']),
-                    (corner, position['combined'])
+                    (name_layer, tuple(position['title'])),
+                    (level_layer, tuple(position['level'])),
+                    (score_layer, tuple(position['score'])),
+                    (rating_layer, tuple(position['rating'])),
+                    (corner, tuple(position['combined']))
                 ]
                 
                 for layer, position in layers:
