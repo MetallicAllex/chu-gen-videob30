@@ -6,5 +6,8 @@ const { generate } = require('youtube-po-token-generator')
 
 generate().then(
     (result) => console.log(JSON.stringify(result)),
-    (error) => console.error(JSON.stringify({ error: error.message }))
+    (error) => {
+        console.error(JSON.stringify({ error: error.message }))
+        process.exitCode = 1
+    }
 )

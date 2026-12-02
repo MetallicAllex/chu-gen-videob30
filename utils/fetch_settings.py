@@ -158,8 +158,11 @@ def render_fetch_settings(G_config, settings=None) -> dict:
         st.write("下载设置")
         col1, col2, col3 = st.columns([1, 0.35, 1.35], vertical_alignment="bottom")
         with col1:
+            downloader = base.get('downloader')
+            if downloader not in ("bilibili", "youtube"):
+                downloader = "bilibili"
             base['downloader'] = st.selectbox("谱面确认视频来源", ["bilibili", "youtube"],
-                                              index=["bilibili", "youtube"].index(base['downloader']))
+                                              index=["bilibili", "youtube"].index(downloader))
         with col2:
             base['use_proxy'] = st.checkbox("使用代理", value=base['use_proxy'],
                                             help="搜索、下载与扫码登录都走这个代理（两个源都一样）。"

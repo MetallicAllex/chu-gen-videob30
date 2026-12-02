@@ -437,10 +437,43 @@ HW_ENCODERS = [
 ENCODER_BY_CODEC = {row['codec']: row for row in HW_ENCODERS}
 
 
-def encoder_tuning(codec):
-    """该编码器的 ffmpeg 调参（返回副本，调用方会就地 extend）。认不出的名字按软编
-    兜底——宁可不给参数，也不把一个未知名字配上陌生参数送进 ffmpeg。"""
-    return list((ENCODER_BY_CODEC.get(codec) or ENCODER_BY_CODEC[SOFTWARE_ENCODER])['tuning'])
+_SOFTWARE_PRESETS = ('ultrafast', 'superfast', 'veryfast', 'faster', 'fast',
+                     'medium', 'slow', 'slower', 'veryslow')
+ENCODER_PRESETS = {
+    'libx264': _SOFTWARE_PRESETS,
+    'libx265': _SOFTWARE_PRESETS,
+    # NVENC 固定 p4；历史配置中的其他档位按非法预设回落到表内 p4。
+    'h264_nvenc': ('p4',),
+    'hevc_nvenc': ('p4',),
+    'h264_qsv': ('veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'),
+    'hevc_qsv': ('veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'),
+    'h264_amf': ('speed', 'balanced', 'quality'),
+    'hevc_amf': ('speed', 'balanced', 'quality'),
+}
+
+
+def normalize_encoder_preset(codec, preset=None):
+    """仅接收当前编码器支持的显式预设；空值/非法值保留历史默认行为。"""
+    if isinstance(preset, str) and preset in ENCODER_PRESETS.get(codec, ()):
+        return preset
+    return None
+
+
+def encoder_tuning(codec, preset=None):
+    """返回独立调参副本；预设不合法时精确保留原编码器默认参数。"""
+    args = list((ENCODER_BY_CODEC.get(codec) or ENCODER_BY_CODEC[SOFTWARE_ENCODER])['tuning'])
+    preset = normalize_encoder_preset(codec, preset)
+    if preset is not None:
+        flag = '-quality' if codec in ('h264_amf', 'hevc_amf') else '-preset'
+        if flag in args:
+            index = args.index(flag)
+            if index + 1 < len(args):
+                args[index + 1] = preset
+            else:
+                args.append(preset)
+        else:
+            args.extend([flag, preset])
+    return args
 
 
 def encoder_probe_order():

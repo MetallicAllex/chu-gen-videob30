@@ -34,6 +34,7 @@ import secrets
 import hashlib
 import base64
 import threading
+import tempfile
 
 import requests
 from urllib.parse import urlencode, urlparse, parse_qs
@@ -213,6 +214,30 @@ def refresh_lxns_token(refresh_token, client_id=None):
 
 
 # ==================== 令牌持久化 ====================
+def _flatten_lxns_token(token_data):
+    """返回扁平令牌副本，不修改 OAuth 库返回的响应对象。"""
+    result = dict(token_data)
+    nested = result.get("data")
+    if isinstance(nested, dict):
+        result.pop("data")
+        result.update(nested)
+    return result
+
+
+def _atomic_write_json(path, data):
+    """同目录短临时文件 + 原子替换，避免并发写坏令牌。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp_file = tempfile.mkstemp(prefix='.oauth-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, path)
+    finally:
+        if os.path.exists(tmp_file):
+            os.remove(tmp_file)
+
+
 def save_lxns_token(token_data, client_id=None):
     """
     保存令牌，附带本地时间戳用于计算过期时刻。
@@ -221,8 +246,7 @@ def save_lxns_token(token_data, client_id=None):
     （{success, code, data: {access_token, expires_in, refresh_token, ...}}），
     这里将 data 提升到顶层，保证 get_lxns_access_token 能正确读取。
     """
-    if isinstance(token_data.get("data"), dict):
-        token_data = {**token_data, **token_data.pop("data")}
+    token_data = _flatten_lxns_token(token_data)
     if client_id:
         token_data["client_id"] = client_id
     _ensure_cred_dir()
@@ -231,14 +255,7 @@ def save_lxns_token(token_data, client_id=None):
         token_data["expires_at"] = time.time() + token_data["expires_in"]
     # 原子替换：截断写会变成下次 load_lxns_token 的 JSONDecodeError，而那条路径是
     # "损坏 → 返回 None"，用户只看到"未登录"，完全不知道令牌其实还在、只是被写坏了。
-    tmp_file = f"{LXNS_TOKEN_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(token_data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_file, LXNS_TOKEN_FILE)
-    finally:
-        if os.path.exists(tmp_file):
-            os.remove(tmp_file)
+    _atomic_write_json(LXNS_TOKEN_FILE, token_data)
 
 
 def load_lxns_token():
@@ -246,9 +263,7 @@ def load_lxns_token():
     try:
         with open(LXNS_TOKEN_FILE, encoding="utf-8") as f:
             token_data = json.load(f)
-        if isinstance(token_data.get("data"), dict):
-            token_data = {**token_data, **token_data.pop("data")}
-        return token_data
+        return _flatten_lxns_token(token_data)
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
@@ -296,9 +311,10 @@ def get_lxns_access_token(stale_token=None):
     if refresh_token:
         client_id = token_data.get("client_id") or LXNS_CLIENT_ID
         try:
-            new_data = refresh_lxns_token(refresh_token, client_id)
+            new_data = _flatten_lxns_token(refresh_lxns_token(refresh_token, client_id))
             # 若响应未签发新的 refresh token 则沿用旧的（避免丢失）
-            new_data.setdefault("refresh_token", refresh_token)
+            if not new_data.get("refresh_token"):
+                new_data["refresh_token"] = refresh_token
             save_lxns_token(new_data, client_id)
             return new_data.get("access_token")
         except (requests.ConnectionError, requests.Timeout) as e:
@@ -360,10 +376,7 @@ def save_fish_token(token_data, client_id=None):
     token_data["saved_at"] = time.time()
     if token_data.get("expires_in"):
         token_data["expires_at"] = time.time() + token_data["expires_in"]
-    tmp_file = FISH_TOKEN_FILE + ".tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(token_data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_file, FISH_TOKEN_FILE)
+    _atomic_write_json(FISH_TOKEN_FILE, token_data)
 
 
 def load_fish_token():
@@ -429,8 +442,20 @@ def get_fish_access_token(stale_token=None):
         client_id = token_data.get("client_id") or FISH_CLIENT_ID
         try:
             new_data = refresh_fish_token(refresh_token, client_id)
-        except Exception:
-            clear_fish_token()  # 刷新失败说明授权已不可用，清掉让界面回到「去授权」
+        except (requests.ConnectionError, requests.Timeout) as e:
+            # 网络故障不能证明授权失效；保留 refresh_token 供下次重试。
+            print(f"水鱼令牌刷新未能完成（网络：{e}），已保留现有 refresh_token")
+            return None
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status in (400, 401, 403):
+                clear_fish_token()  # 上游明确拒绝刷新时回到「去授权」
+            else:
+                # 限流、请求超时及服务端故障都可以重试，不能据此吊销本地授权。
+                print(f"水鱼令牌刷新未能完成（HTTP {status}），已保留现有 refresh_token")
+            return None
+        except Exception as e:
+            print(f"水鱼令牌刷新未能完成（{e}），已保留现有 refresh_token")
             return None
         # 响应按理会带轮换后的新 refresh_token；万一缺失就沿用旧的，避免断链
         new_data.setdefault("refresh_token", refresh_token)

@@ -3,7 +3,7 @@ import os, traceback
 import streamlit as st
 from datetime import datetime
 from utils.ImageUtils import render_all_images
-from utils.PageUtils import parse_oped_text_markers
+from utils.PageUtils import apply_oped_text_markers
 from utils.Variables import font_path, image_root_path
 from utils.PathUtils import read_global_config, save_config, load_config, get_data_paths, get_user_versions, is_artifact_valid
 
@@ -105,13 +105,13 @@ def edit_context_widget(name, config, config_file_path):
             # 保存按钮
             if st.button("保存", key=f"save_{name}", icon="💾", width='stretch'):
                 try:
-                    # 内联标记 → 配置键：[静音]→no_sound，[无底图]→no_overlay。
-                    # 标记保留在文本中（可见、可随时改），每次保存按当前文本重新解析
+                    # 输入时 items 已被原地更新；从磁盘取旧文本才能识别最后一个标记被删除。
+                    previous_items = {
+                        it['id']: it for it in load_config(config_file_path).get(name, [])
+                    }
                     for it in items:
-                        _, flags = parse_oped_text_markers(it.get('text', ''))
-                        if flags is not None:
-                            it['no_overlay'] = flags['no_overlay']
-                            it['no_sound'] = flags['no_sound']
+                        previous_text = previous_items.get(it['id'], {}).get('text', '')
+                        apply_oped_text_markers(it, previous_text)
 
                     # 更新配置
                     config[name] = items
@@ -126,6 +126,12 @@ def edit_context_widget(name, config, config_file_path):
 @st.fragment
 def video_settings_widget(config_file_path):
     """视频参数设置组件"""
+    def safe_index(options, value, default=0):
+        try:
+            return options.index(value)
+        except ValueError:
+            return default
+
     config = load_config(config_file_path)
     with st.expander("文本渲染参数", expanded=True, icon="📺"):
         setting_area = st.selectbox("选择要修改的区域", ["intro", "content"],
@@ -136,7 +142,7 @@ def video_settings_widget(config_file_path):
             with setting_col1:
                 # 设置 UI
                 font_options = os.listdir(font_path)
-                new_font = st.selectbox("字体", font_options, key="font_select", index=font_options.index(style_config['font']), 
+                new_font = st.selectbox("字体", font_options, key="font_select", index=safe_index(font_options, style_config['font']),
                                         help=f"字体文件名，将其放在 {os.path.abspath(font_path)} 目录下")
                 style_config['font'] = new_font
                 
@@ -238,14 +244,14 @@ def video_settings_widget(config_file_path):
                     horizontal_align = align_settings['horizontal']
                     new_horizontal_align = st.selectbox(
                         "水平对齐", ["left", "center", "right"],
-                        key="horizontal_align", index=horizontal_align.index(horizontal_align)
+                        key="horizontal_align", index=safe_index(["left", "center", "right"], horizontal_align)
                     )
                     align_settings['horizontal'] = new_horizontal_align
                     
                     vertical_align = align_settings['vertical']
                     new_vertical_align = st.selectbox(
                         "垂直对齐", ["top", "center", "bottom"],
-                        key="vertical_align", index=vertical_align.index(vertical_align)
+                        key="vertical_align", index=safe_index(["top", "center", "bottom"], vertical_align)
                     )
                     align_settings['vertical'] = new_vertical_align
                     

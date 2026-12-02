@@ -6,7 +6,7 @@ from pytubefix import YouTube, Search
 from utils.PathUtils import read_global_config
 from utils.PageUtils import remove_html_tags_and_invalid_chars
 from bilibili_api import login_v2, user, search, video, Credential, sync, HEADERS
-import os, json, asyncio, pickle, threading, traceback, subprocess, shutil, requests, time
+import os, json, asyncio, pickle, threading, traceback, subprocess, shutil, requests, time, tempfile
 
 # httpx 单独 import：它在合并那行里会先抛裸 ModuleNotFoundError，用户看不到该装什么。
 # 本项目的视频分片下载本来就依赖 httpx，缺它等于下载功能不可用，所以这里 fail fast 并给指令。
@@ -77,45 +77,60 @@ def custom_po_token_verifier() -> Tuple[str, str]:
     config = read_global_config()
     # with open("global_config.yaml", "r", encoding="utf-8") as f:
     #     config = yaml.load(f, Loader=yaml.FullLoader)
-    
-    if config['CUSTOMER_PO_TOKEN']['visitor_data'] == "" or config['CUSTOMER_PO_TOKEN']['po_token'] == "":
+
+    po_token_section = config.get('CUSTOMER_PO_TOKEN') or {}
+    if not isinstance(po_token_section, dict):
+        print("global_config.yaml 中 CUSTOMER_PO_TOKEN 不是字典，请检查配置")
+        po_token_section = {}
+
+    visitor_data = po_token_section.get('visitor_data', '')
+    po_token = po_token_section.get('po_token', '')
+    if visitor_data == "" or po_token == "":
         print("未配置CUSTOMER_PO_TOKEN，请检查global_config.yaml")
 
     # print(f"/Customer PO Token/\n"
-    #       f"visitor_data: {config['CUSTOMER_PO_TOKEN']['visitor_data']}, \n"
-    #       f"po_token: {config['CUSTOMER_PO_TOKEN']['po_token']}")
+    #       f"visitor_data: {visitor_data}, \n"
+    #       f"po_token: {po_token}")
 
-    return config["CUSTOMER_PO_TOKEN"]["visitor_data"], config["CUSTOMER_PO_TOKEN"]["po_token"]
+    return visitor_data, po_token
         
 # 两条失败路径都 `return None, None`（= 没有可用 token），返回类型必须如实写 Optional
 def autogen_po_token_verifier() -> Tuple[Optional[str], Optional[str]]:
     # 自动生成 PO Token
     script_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "external_scripts", "po_token_generator.js")
-    result = subprocess.run(["node", script_path], capture_output=True, text=True)
-    
+    if not os.path.isfile(script_path):
+        print(f"PO Token 生成脚本不存在: {script_path}")
+        return None, None
+    if shutil.which("node") is None:
+        print("未检测到 Node.js，无法自动生成 PO Token；请安装 Node.js 或改用自定义 PO Token")
+        return None, None
+    try:
+        result = subprocess.run(["node", script_path], capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"PO Token 生成脚本无法执行: {type(e).__name__}: {e}")
+        return None, None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or '').strip()[-500:]
+        print(f"PO Token 生成脚本执行失败（返回码 {result.returncode}）: {detail}")
+        return None, None
+
     try:
         cleaned_output = result.stdout.strip()  # 尝试清理输出中的空白字符
         output = json.loads(cleaned_output)
-        # print(f"PO Token生成结果: {output}")
     except json.JSONDecodeError as e:
         print(f"验证 PO Token 生成失败 (JSON 解析错误): {str(e)}")
-        print(f"原始输出内容: {repr(result.stdout)}")  # 使用repr()显示所有特殊字符
-        
-        if result.stderr:
-            print(f"外部脚本错误输出: {result.stderr}")
         return None, None
-    
-    # 检查输出中是否含有特定键
-    if "visitorData" not in output or "poToken" not in output:
-        print("验证PO Token生成失败: 输出中不包含有效值")
-        print(f"原始输出内容: {repr(result.stdout)}")
+
+    if not isinstance(output, dict):
+        print("验证 PO Token 生成失败: 输出不是 JSON 对象")
         return None, None
-    
-    # print(f"/Auto Generated PO Token/\n"
-    #       f"visitor_data: {output['visitor_data']}, \n"
-    #       f"po_token: {output['po_token']}")
-    
-    return output["visitorData"], output["poToken"]
+    visitor_data = output.get("visitorData")
+    po_token = output.get("poToken")
+    if not isinstance(visitor_data, str) or not visitor_data.strip() or not isinstance(po_token, str) or not po_token.strip():
+        print("验证 PO Token 生成失败: visitorData 或 poToken 缺失/为空")
+        return None, None
+
+    return visitor_data, po_token
 
 
 def _po_token_verifier(verify):
@@ -162,6 +177,8 @@ def convert_duration_to_seconds(duration: str) -> int:
     except (ValueError, TypeError, AttributeError):
         # 裸 except 会连 KeyboardInterrupt 一起吞掉；这里真正要兜的只有
         # "mm:ss 解析不了"（非数字、多段冒号、传进来的不是字符串）
+        if duration is None:
+            return 0
         return int(duration)
 
 # def load_credential(credential_path):
@@ -211,12 +228,11 @@ def save_credential(credential, credential_path):
     凭证 pickle 坏一半的话，下次 load_credential 的 pickle.load 会抛，然后按"损坏"分支
     把文件删掉，用户被强制重新扫码 —— 所以绝不能就地截断重写。
     """
-    folder = os.path.dirname(credential_path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    tmp_file = f"{credential_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    folder = os.path.dirname(os.path.abspath(credential_path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp_file = tempfile.mkstemp(prefix='.cred-', suffix='.tmp', dir=folder)
     try:
-        with open(tmp_file, 'wb') as f:
+        with os.fdopen(fd, 'wb') as f:
             pickle.dump(credential, f)
         for _ in range(20):
             try:
@@ -323,66 +339,73 @@ async def download_url_from_bili(url: str, out: str, info: str, max_retries=3, p
         pool=None
     )
     
-    # 记录已下载的大小
-    downloaded_size = 0
+    # 从磁盘现有partial初始化偏移，保证重试或重启后续传位置正确。
+    downloaded_size = os.path.getsize(out) if os.path.exists(out) else 0
     retry_count = 0
-    
+
     while retry_count < max_retries:
         try:
-            # 检查是否已有部分下载的文件，实现断点续传
             headers = HEADERS.copy()
-            if os.path.exists(out) and downloaded_size > 0:
-                # 设置Range头，从已下载的位置继续
+            if downloaded_size > 0:
                 headers['Range'] = f'bytes={downloaded_size}-'
                 print(f"\n      -- [尝试续传，从 {downloaded_size} 字节处继续]")
-            
-            async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=True,
+
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True,
                                          proxy=proxy) as sess:
-                resp = await sess.get(url)
-                
-                # 检查响应状态
+                resp = await sess.get(url, headers=headers)
+
                 if resp.status_code == 416:  # Range Not Satisfiable
-                    # 文件可能已经下载完成
-                    if os.path.exists(out) and os.path.getsize(out) >= int(resp.headers.get('content-length', 0)):
+                    content_range = resp.headers.get('content-range', '')
+                    total_text = content_range.rsplit('/', 1)[-1] if '/' in content_range else ''
+                    if total_text.isdigit() and downloaded_size >= int(total_text):
                         print(f"      -- [{info} 已经下载完成]")
                         return
-                
+                    # 本地partial与服务器长度不一致，丢弃偏移后从头下载。
+                    downloaded_size = 0
+                    headers.pop('Range', None)
+                    resp = await sess.get(url, headers=headers)
+
                 resp.raise_for_status()
-                
-                # 获取总大小
-                total_length = resp.headers.get('content-length')
-                if total_length:
-                    total_length = int(total_length)
-                    # 如果是续传，调整总大小
-                    if 'Range' in headers:
-                        total_length += downloaded_size
-                
-                # 以追加模式打开文件
-                mode = 'ab' if downloaded_size > 0 else 'wb'
-                with open(out, mode) as f:
+
+                length_text = resp.headers.get('content-length')
+                try:
+                    response_length = int(length_text) if length_text else None
+                except ValueError:
+                    response_length = None
+
+                if downloaded_size > 0 and resp.status_code == 206:
+                    total_length = (response_length + downloaded_size
+                                    if response_length is not None else None)
+                    mode = 'ab'
                     process = downloaded_size
-                    
+                else:
+                    # 服务端忽略Range返回200时，必须覆盖旧partial，不能追加造成损坏。
+                    if downloaded_size > 0:
+                        print(f"\n      -- [服务端未接受续传，重新下载 {info}]")
+                    downloaded_size = 0
+                    total_length = response_length
+                    mode = 'wb'
+                    process = 0
+
+                with open(out, mode) as f:
                     async for chunk in resp.aiter_bytes(1024 * 1024):  # 1MB chunks
                         if not chunk:
                             break
-                        
                         f.write(chunk)
                         process += len(chunk)
-                        
+
                         if total_length:
                             percentage = (process / total_length) * 100
                             print(f'      -- [正在从bilibili下载流: {info} {percentage:.2f}%]', end='\r')
                         else:
                             print(f'      -- [正在从bilibili下载流: {info} 已下载 {process/1024/1024:.2f}MB]', end='\r')
-                    
-                    downloaded_size = process
-                    
-                    # 检查是否下载完整
-                    if total_length and downloaded_size < total_length:
-                        raise Exception(f"下载不完整: {downloaded_size}/{total_length}")
-                    
-                    print(f"\n      -- [{info} 下载完成，共 {downloaded_size/1024/1024:.2f}MB]")
-                    return
+
+                downloaded_size = process
+                if total_length and downloaded_size != total_length:
+                    raise httpx.ReadError(f"下载不完整: {downloaded_size}/{total_length}")
+
+                print(f"\n      -- [{info} 下载完成，共 {downloaded_size/1024/1024:.2f}MB]")
+                return
                     
         except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ReadError, 
                 httpx.RemoteProtocolError, httpx.NetworkError) as e:
@@ -444,22 +467,9 @@ class UserFacingDownloadError(RuntimeError):
 
 
 def _ffmpeg_bin(tool_name: str = 'ffmpeg') -> str:
-    """复用渲染链路那个解析器（运行目录 → 应用根目录 → PATH）。
-
-    自己再留一层兜底不是为了重写逻辑，而是让只被部分更新的安装也能跑：
-    万一 `utils/Quadrants/RenderIO.py` 还是旧版（只认 cwd）或缺件，这里仍能找到
-    随包放在应用根目录的那份 ffmpeg，不必要求用户拷文件或改 PATH。
-    """
-    try:
-        from utils.Quadrants.RenderIO import get_ffmpeg_binary
-        return get_ffmpeg_binary(tool_name)
-    except Exception:
-        executable = f"{tool_name}.exe" if os.name == 'nt' else tool_name
-        app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        bundled = os.path.join(app_root, executable)
-        if os.path.exists(bundled):
-            return bundled
-        return shutil.which(tool_name) or tool_name
+    """统一复用渲染链路的 ffmpeg/ffprobe 路径解析器。"""
+    from utils.Quadrants.RenderIO import get_ffmpeg_binary
+    return get_ffmpeg_binary(tool_name)
 
 
 def merge_streams(input_files, output_file):
@@ -468,25 +478,37 @@ def merge_streams(input_files, output_file):
     旧实现是 os.system 拼字符串 + `> NUL 2>&1`：ffmpeg 的报错被丢掉、返回码没人看，
     "合并完成"因此是无条件打印，真相只剩下游存在性校验，且不带任何成因。
     """
-    staged = f"{output_file}.part"
+    folder = os.path.dirname(os.path.abspath(output_file))
+    os.makedirs(folder, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix='.merge-', suffix='.part.mp4', dir=folder)
+    os.close(fd)
     cmd = [_ffmpeg_bin(), '-y']
     for stream_file in input_files:
         cmd += ['-i', stream_file]
     cmd += ['-vcodec', 'copy', '-acodec', 'copy', '-f', 'mp4', staged]
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
-    except OSError as e:
-        return f"无法启动 ffmpeg（{cmd[0]}）：{e}"
+        try:
+            from utils.Quadrants.RenderIO import run_owned_complete
+            returncode, _out, stderr = run_owned_complete(cmd, encoding='utf-8', timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"无法执行 ffmpeg（{cmd[0]}）：{type(e).__name__}: {e}"
 
-    if result.returncode == 0 and os.path.isfile(staged) and os.path.getsize(staged) > 0:
-        os.replace(staged, output_file)
-        return None
+        if returncode == 0 and os.path.isfile(staged) and os.path.getsize(staged) > 0:
+            try:
+                os.replace(staged, output_file)
+            except OSError as e:
+                return f"合并完成但替换输出文件失败：{e}"
+            return None
 
-    if os.path.exists(staged):
-        os.remove(staged)
-    lines = [line.strip() for line in (result.stderr or '').splitlines() if line.strip()]
-    return " / ".join(lines[-4:]) or f"ffmpeg 退出码 {result.returncode}，且没有产出文件"
+        lines = [line.strip() for line in (stderr or '').splitlines() if line.strip()]
+        return " / ".join(lines[-4:]) or f"ffmpeg 退出码 {returncode}，且没有产出文件"
+    finally:
+        try:
+            if os.path.exists(staged):
+                os.remove(staged)
+        except OSError:
+            pass
 
 
 def stash_failed_streams(temp_files, clip_name):
@@ -549,38 +571,49 @@ async def bilibili_download(bvid, credential, output_name, output_path, high_res
     # videos/downloads（实测会在那里建出 music_datasets/status）。现在一律绝对路径，不切目录。
     output_file = os.path.abspath(os.path.join(output_path, f"{output_name}.mp4"))
     os.makedirs(output_path, exist_ok=True)
-    flv_temp = os.path.join(output_path, "flv_temp.flv")
-    video_temp = os.path.join(output_path, "video_temp.m4s")
-    audio_temp = os.path.join(output_path, "audio_temp.m4s")
+    # 每次调用独占临时目录：本次重试可续传，其他视频/并发任务不会接上这些 partial。
+    temp_dir = tempfile.mkdtemp(prefix='.bili-', dir=os.path.dirname(output_file))
+    flv_temp = os.path.join(temp_dir, "flv_temp.flv")
+    video_temp = os.path.join(temp_dir, "video_temp.m4s")
+    audio_temp = os.path.join(temp_dir, "audio_temp.m4s")
 
-    if is_flv_mp4:
-        # FLV 流下载（增加重试次数）
-        await download_url_from_bili(video_stream.url, flv_temp, "FLV 音视频", max_retries=5, proxy=proxy)
-        error = merge_streams([flv_temp], output_file)
-        if error:
-            kept = stash_failed_streams([flv_temp], output_name)
-            raise UserFacingDownloadError(f"封装 FLV 失败: {error}（输入已保留为 {', '.join(kept)}）")
-        os.remove(flv_temp)
-        print(f"下载完成，存储为: {output_name}.mp4")
+    try:
+        if is_flv_mp4:
+            # FLV 流下载（增加重试次数）
+            await download_url_from_bili(video_stream.url, flv_temp, "FLV 音视频", max_retries=5, proxy=proxy)
+            error = merge_streams([flv_temp], output_file)
+            if error:
+                kept = stash_failed_streams([flv_temp], output_name)
+                raise UserFacingDownloadError(f"封装 FLV 失败: {error}（输入已保留为 {', '.join(kept)}）")
+            os.remove(flv_temp)
+            print(f"下载完成，存储为: {output_name}.mp4")
+        else:
+            # MP4 流下载（增加重试次数）
+            # 这句判空在使用点重复一遍：上面那句是 `not is_flv_mp4 and audio_stream is None`
+            # 的合成式，"判过非空"这个结论在静态检查里带不进这个分支（运行时真到不了——
+            # 上面已经拦过了）。放在下载之前，万一将来有人挪动守卫，也不会先落一半临时文件。
+            if audio_stream is None:
+                raise UserFacingDownloadError(no_stream)
+            await download_url_from_bili(video_stream.url, video_temp, "视频流", max_retries=5, proxy=proxy)
+            await download_url_from_bili(audio_stream.url, audio_temp, "音频流", max_retries=5, proxy=proxy)
+
+            print(f"下载完成，正在合并视频和音频")
+            error = merge_streams([video_temp, audio_temp], output_file)
+            if error:
+                kept = stash_failed_streams([video_temp, audio_temp], output_name)
+                raise UserFacingDownloadError(f"合并音视频失败: {error}（输入已保留为 {', '.join(kept)}）")
+            for temp in (video_temp, audio_temp):
+                if os.path.exists(temp):
+                    os.remove(temp)
+            print(f"合并完成，存储为: {output_name}.mp4")
+    except UserFacingDownloadError:
+        # 合并错误已有 stash_failed_streams 的具体文件路径，保持原有诊断展示。
+        raise
+    except Exception as exc:
+        # 下载中断的 partial 保留供诊断，但以后另一个任务不会复用它。
+        raise UserFacingDownloadError(f"下载媒体流失败: {exc}（已下载的流保留在 {temp_dir}）") from exc
     else:
-        # MP4 流下载（增加重试次数）
-        # 这句判空在使用点重复一遍：上面那句是 `not is_flv_mp4 and audio_stream is None`
-        # 的合成式，"判过非空"这个结论在静态检查里带不进这个分支（运行时真到不了——
-        # 上面已经拦过了）。放在下载之前，万一将来有人挪动守卫，也不会先落一半临时文件。
-        if audio_stream is None:
-            raise UserFacingDownloadError(no_stream)
-        await download_url_from_bili(video_stream.url, video_temp, "视频流", max_retries=5, proxy=proxy)
-        await download_url_from_bili(audio_stream.url, audio_temp, "音频流", max_retries=5, proxy=proxy)
-
-        print(f"下载完成，正在合并视频和音频")
-        error = merge_streams([video_temp, audio_temp], output_file)
-        if error:
-            kept = stash_failed_streams([video_temp, audio_temp], output_name)
-            raise UserFacingDownloadError(f"合并音视频失败: {error}（输入已保留为 {', '.join(kept)}）")
-        for temp in (video_temp, audio_temp):
-            if os.path.exists(temp):
-                os.remove(temp)
-        print(f"合并完成，存储为: {output_name}.mp4")
+        os.rmdir(temp_dir)
 
 class Downloader(ABC):
     """下载器契约。抽象方法的方法体只是 pass，不写返回类型时静态检查会把契约读成
@@ -1257,10 +1290,8 @@ def streamlit_login_bilibili(credential_path="cred_datas/bilibili_cred.pkl"):
             # 获取用户名
             username = sync(user.get_self_info(credential))['name']
             
-            # 保存凭证
-            os.makedirs(os.path.dirname(credential_path), exist_ok=True)
-            with open(credential_path, 'wb') as f:
-                pickle.dump(credential, f)
+            # 保存凭证（原子替换，避免登录中断留下半截 pickle）
+            save_credential(credential, credential_path)
             
             # 清理会话
             del st.session_state.bilibili_login_session
@@ -1541,8 +1572,7 @@ class BilibiliDownloader(Downloader):
         
         print(f"\n#####【登录bilibili成功，登录账号为：{sync(user.get_self_info(credential))['name']}】")
         self.credential = credential
-        with open(credential_path, 'wb') as f:
-            pickle.dump(credential, f)
+        save_credential(credential, credential_path)
         return True
     
     # def _login_terminal(self, credential_path):

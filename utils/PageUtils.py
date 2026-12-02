@@ -1,5 +1,6 @@
 import os
 import ast
+import math
 import re, subprocess
 import shutil, streamlit as st
 from datetime import datetime
@@ -78,6 +79,17 @@ def parse_oped_text_markers(text: str):
         'no_sound': '静音' in found,
     }
 
+def apply_oped_text_markers(item, previous_text=''):
+    """保存时同步标记开关；旧无标记配置的显式开关保持不变。"""
+    _, flags = parse_oped_text_markers(item.get('text', ''))
+    if flags is None:
+        _, previous_flags = parse_oped_text_markers(previous_text)
+        if previous_flags is None:
+            return
+        flags = {'no_overlay': False, 'no_sound': False}
+    item.update(flags)
+
+
 def get_ffmpeg_version():
     try:
         # 调用 ffmpeg -version 命令
@@ -90,10 +102,11 @@ def get_ffmpeg_version():
             bundled = os.path.join(APP_ROOT, 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
             ffmpeg_bin = next((c for c in (bundled, shutil.which('ffmpeg')) if c and os.path.exists(c)),
                               'ffmpeg')
-        result = subprocess.run([ffmpeg_bin, '-version'], 
-                              capture_output=True, 
-                              text=True, 
-                              check=True)
+        result = subprocess.run([ffmpeg_bin, '-version'],
+                              capture_output=True,
+                              text=True,
+                              check=True,
+                              timeout=10)
         
         # 从输出中提取版本号
         version_match = re.search(r'ffmpeg version (\S+)', result.stdout)
@@ -104,6 +117,8 @@ def get_ffmpeg_version():
             
     except FileNotFoundError:
         return "FFmpeg 未安装或不在 PATH 中"
+    except subprocess.TimeoutExpired:
+        return "FFmpeg 版本探测超时"
     except subprocess.CalledProcessError as e:
         return f"命令执行错误: {e}"
 
@@ -166,6 +181,8 @@ def calculate_rating(score: int, constant: float) -> float:
 
 def _truncate(value: float) -> float:
     """ 强制保留两位小数（直接截断） """
+    if not math.isfinite(value):
+        return 0.0
     return float(Decimal(str(value)).quantize(Decimal('0.00'), rounding=ROUND_HALF_UP))
 
 def assign_clip_ids(b50_data, best_or_new, clip_prefixes=None):

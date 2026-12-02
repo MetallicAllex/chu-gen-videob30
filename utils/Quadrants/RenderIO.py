@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import tempfile
 import cv2
 import numpy as np
 from collections import deque
@@ -28,7 +29,8 @@ from typing import Optional, Tuple
 # 拖上 cv2/numpy。encoder_tuning 也从这里过一道手，SegmentUtils 沿用同一个导入口。
 from utils.Variables import (SOFTWARE_ENCODER, SOFTWARE_ENCODERS,
                              ENCODER_BY_CODEC,
-                             encoder_probe_order, encoder_tuning)
+                             encoder_probe_order, encoder_tuning,
+                             normalize_encoder_preset)
 
 
 class SegmentRenderError(RuntimeError):
@@ -283,34 +285,51 @@ def resolve_encoder(encoder_param: dict) -> str:
 # 转手）：SegmentUtils 与这里共用同一份，不再各存一张。
 
 
-def get_ffmpeg_encoder_args(codec: str, bitrate: str = "5000k") -> list:
+def get_ffmpeg_encoder_args(codec: str, bitrate: str = "5000k", preset=None) -> list:
     """`-c:v <编码器> -b:v <码率> + 调参`。未知名字一律按 libx264 编：宁可退回稳的，
     也不要把一个 ffmpeg 不认的编码器名送进命令行（旧版是静默换的，这里说一声）。"""
+    preset = normalize_encoder_preset(codec, preset)
     if codec not in ENCODER_BY_CODEC:
         if codec and codec != SOFTWARE_ENCODER:
             print(f"[RenderIO] 未知编码器 {codec!r}，本次按 {SOFTWARE_ENCODER} 编码")
         codec = SOFTWARE_ENCODER
-    return ['-c:v', codec, '-b:v', bitrate] + encoder_tuning(codec)
+    return ['-c:v', codec, '-b:v', bitrate] + (encoder_tuning(codec) if preset is None
+                                                    else encoder_tuning(codec, preset))
 
 
 # ============================================================================
 # 音频响度测量
 # ============================================================================
 
-# (path, start, duration) -> RMS dB；避免对同一音频（如各 info 片段共用的 bgm.mp3）
-# 重复 spawn ffmpeg volumedetect 子进程。只缓存成功值，不缓存失败兜底 -20.0。
+# (文件身份, start, duration) -> RMS dB；避免对同一音频（如各 info 共用的 BGM）
+# 重复 spawn ffmpeg volumedetect。原路径素材被替换后必须重新测量，不缓存失败值。
 _audio_rms_cache = {}
+
+
+def _audio_file_identity(path):
+    try:
+        st = os.stat(path)
+        return (os.path.normcase(os.path.abspath(path)), st.st_dev, st.st_ino,
+                st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _cache_put(cache, key, value, limit=512):
+    """有界插入：刷新键序并淘汰最旧项，避免文件替换后缓存无限增长。"""
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > limit:
+        cache.pop(next(iter(cache)))
 
 
 def _measure_audio_rms(audio_path: str, start: float = 0,
                        duration: Optional[float] = None) -> float:
-    """用 FFmpeg volumedetect 测量音频片段 RMS 电平 (dB)，失败返回 -20.0。
-
-    结果按 (path, start, duration) 缓存：同一 bgm 被多个 info 片段测量时只跑一次子进程。
-    """
-    key = (audio_path, round(float(start), 2),
+    """用 FFmpeg volumedetect 测量 RMS 电平 (dB)，按文件身份与窗口缓存成功值。"""
+    identity = _audio_file_identity(audio_path)
+    key = (identity, round(float(start), 2),
            round(float(duration), 2) if duration else None)
-    cached = _audio_rms_cache.get(key)
+    cached = _audio_rms_cache.get(key) if identity is not None else None
     if cached is not None:
         return cached
 
@@ -325,9 +344,10 @@ def _measure_audio_rms(audio_path: str, start: float = 0,
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=30)
         match = re.search(r'mean_volume:\s*([-\d.]+)\s*dB', result.stderr)
-        if match:
+        if result.returncode == 0 and match:
             val = float(match.group(1))
-            _audio_rms_cache[key] = val
+            if identity is not None and _audio_file_identity(audio_path) == identity:
+                _cache_put(_audio_rms_cache, key, val)
             return val
     except Exception as e:
         print(f"[RenderIO] Warning: 音频RMS测量失败: {e}")
@@ -351,7 +371,7 @@ def run_owned_command(cmd: list, **kwargs):
             job.unregister_child(process)
 
 
-def run_owned_complete(cmd: list, encoding: Optional[str] = 'utf-8'):
+def run_owned_complete(cmd: list, encoding: Optional[str] = 'utf-8', timeout=None):
     """run_owned_command 的"要返回码 + 两条流"版本，供 SegmentUtils 编码用。
 
     encoding 必须允许 None：IslandConcat 三处调用**刻意**传 None 走本机 locale，
@@ -362,14 +382,21 @@ def run_owned_complete(cmd: list, encoding: Optional[str] = 'utf-8'):
     私有的，`cancel_render` 手里没有进程对象，只能等这条 ffmpeg 自己编完——**取消点了没反应**
     就是这么来的。登记给当前 job 之后，取消会真的终止这次编码。
     """
+    render_checkpoint()
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding=encoding, errors='replace')
     job = _ACTIVE_RENDER_JOB
     if job is not None:
         job.register_child(process)
     try:
-        out, err = process.communicate()
+        out, err = process.communicate() if timeout is None else process.communicate(timeout=timeout)
+        render_checkpoint()
         return process.returncode, out, err
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        render_checkpoint()
+        raise
     finally:
         if job is not None:
             job.unregister_child(process)
@@ -398,11 +425,17 @@ def _start_ffmpeg(cmd: list, capture_stdout: bool = False, bufsize: int = 0, ren
         except Exception:
             pass
         finally:
-            if render_job is not None:
-                render_job.unregister_child(process)
+            try:
+                if stderr is not None:
+                    stderr.close()
+            finally:
+                if render_job is not None:
+                    render_job.unregister_child(process)
 
-    threading.Thread(target=_drain, daemon=True,
-                     name="ffmpeg-stderr-drain").start()
+    drain_thread = threading.Thread(target=_drain, daemon=True,
+                                    name="ffmpeg-stderr-drain")
+    process._stderr_drain_thread = drain_thread
+    drain_thread.start()
     return process, tail
 
 
@@ -478,14 +511,15 @@ class HWAccelFrameReader:
         self._current_pos = 0
 
     def _probe(self):
-        result = subprocess.run(
+        returncode, out, stderr = run_owned_complete(
             [get_ffmpeg_binary('ffprobe'), '-v', 'error',
              '-select_streams', 'v:0',
              '-show_entries', 'stream=width,height,r_frame_rate,duration',
              '-of', 'json', self.video_path],
-            capture_output=True, text=True
-        )
-        info = json.loads(result.stdout)['streams'][0]
+            encoding='utf-8', timeout=15)
+        if returncode != 0:
+            raise RuntimeError(f"视频探测失败：{self.video_path}：{(stderr or '')[-300:]}")
+        info = json.loads(out)['streams'][0]
         self.width = int(info['width'])
         self.height = int(info['height'])
         fps_str = info['r_frame_rate']
@@ -557,8 +591,9 @@ def _av1_hw_decode_available(video_path: str, width: int, height: int) -> bool:
     只认 ffmpeg debug 日志里的 `AV1 decode get format: d3d11`。返回码不能作判据：
     强制 libdav1d 软解、以及 4:4:4 这类硬解不支持的流，rc 同样是 0。
     """
-    key = (os.path.abspath(video_path), int(width), int(height))
-    if key in _av1_hw_decode_cache:
+    identity = _audio_file_identity(video_path)
+    key = (identity, int(width), int(height))
+    if identity is not None and key in _av1_hw_decode_cache:
         return _av1_hw_decode_cache[key]
     ok = False
     try:
@@ -571,13 +606,40 @@ def _av1_hw_decode_available(video_path: str, width: int, height: int) -> bool:
         ok = probe.returncode == 0 and 'AV1 decode get format: d3d11' in probe.stderr
     except (OSError, subprocess.SubprocessError) as e:
         print(f"[RenderIO] AV1 硬解探测失败，按不可用处理: {e}")
-    _av1_hw_decode_cache[key] = ok
+    if identity is not None and _audio_file_identity(video_path) == identity:
+        _cache_put(_av1_hw_decode_cache, key, ok, limit=256)
     return ok
 
 
 def clear_av1_hw_decode_cache():
     """清空按文件缓存的硬解探测结果（页 6「重新探测」入口）。"""
     _av1_hw_decode_cache.clear()
+
+
+def _open_video_capture(video_path):
+    """可选的 OpenCV 解码线程上限；默认/不支持时保持原生打开方式。"""
+    raw_threads = os.environ.get('QUAD_DECODE_THREADS', '0')
+    try:
+        threads = int(raw_threads)
+    except ValueError:
+        if raw_threads != '0':
+            print(f"[RenderIO] 忽略非法 QUAD_DECODE_THREADS={raw_threads!r}，使用 OpenCV 默认线程数")
+        threads = 0
+    if threads != 0 and not 0 < threads <= 64:
+        print(f"[RenderIO] QUAD_DECODE_THREADS={threads} 超出 1–64，使用 OpenCV 默认线程数")
+        threads = 0
+    prop = getattr(cv2, 'CAP_PROP_N_THREADS', None)
+    if prop is not None and 0 < threads <= 64:
+        cap = None
+        try:
+            cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG, [prop, threads])
+            if cap.isOpened() and cap.get(prop) == threads:
+                return cap
+        except (cv2.error, TypeError):
+            pass
+        if cap is not None:
+            cap.release()
+    return cv2.VideoCapture(video_path)
 
 
 class VideoFrameReader:
@@ -589,7 +651,7 @@ class VideoFrameReader:
             av1_decoder = 'auto'
 
         def _open():
-            cap = cv2.VideoCapture(video_path)
+            cap = _open_video_capture(video_path)
             if not cap.isOpened():
                 cap.release()
                 raise IOError(f"无法打开视频: {video_path}")
@@ -671,14 +733,19 @@ class VideoFrameReader:
         return None
 
     def close(self):
-        if self.cap:
-            self.cap.release()
+        cap = getattr(self, 'cap', None)
+        if cap is not None:
+            self.cap = None
+            cap.release()
 
     def __del__(self):
         try:
             self.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                print(f"[RenderIO] VideoFrameReader 释放失败: {exc}")
+            except Exception:
+                pass
 
 
 class FramePump:
@@ -765,7 +832,7 @@ class FramePump:
 # FFmpeg 写入管线
 # ============================================================================
 
-# (abs_path, mtime, size) -> 是否含音频流。只缓存探测成功的结论。
+# 文件身份 -> 是否含音频流。只缓存探测成功且文件未变化的结论。
 _audio_stream_cache = {}
 
 
@@ -778,11 +845,10 @@ def has_audio_stream(path: str) -> bool:
     探测本身失败（工具缺失/文件被锁）时按"有音频"处理，保持旧行为，让 ffmpeg 自己
     给出可定位的报错，而不是静默换成静音轨。
     """
-    try:
-        st = os.stat(path)
-        key = (os.path.abspath(path), int(st.st_mtime), st.st_size)
-    except OSError:
+    identity = _audio_file_identity(path)
+    if identity is None:
         return False
+    key = identity
     if key in _audio_stream_cache:
         return _audio_stream_cache[key]
     try:
@@ -801,19 +867,52 @@ def has_audio_stream(path: str) -> bool:
               f"{tail[-1] if tail else result.returncode}")
         return True
     has = bool(result.stdout.strip())
-    _audio_stream_cache[key] = has
+    if _audio_file_identity(path) == identity:
+        _cache_put(_audio_stream_cache, key, has)
     return has
 
 
 class FFmpegWriter:
     """通过 stdin pipe 向 FFmpeg 写入裸 rgb24 帧并编码（含音频滤镜）。"""
 
+    _TEMP_PREFIX = '.quad-'
+    _TEMP_SUFFIX = '.tmp'
+    _active_outputs = set()
+    _active_outputs_lock = threading.Lock()
+
+    @classmethod
+    def cleanup_stale_outputs(cls, directory: str):
+        """只回收过期孤儿暂存；本进程仍持有的长任务暂存也不能删除。"""
+        now_ts = time.time()
+        with cls._active_outputs_lock:
+            for name in os.listdir(directory):
+                if not ((name.startswith(cls._TEMP_PREFIX) and name.endswith(cls._TEMP_SUFFIX))
+                        or name.endswith('.quadtmp')):
+                    continue
+                path = os.path.abspath(os.path.join(directory, name))
+                if os.path.normcase(path) in cls._active_outputs:
+                    continue
+                try:
+                    if os.path.isfile(path) and now_ts - os.path.getmtime(path) > 1800:
+                        os.remove(path)
+                except OSError:
+                    pass
+
+    def _release_temp(self):
+        with self._active_outputs_lock:
+            self._active_outputs.discard(os.path.normcase(os.path.abspath(self._tmp_output_path)))
+
+    def _wait_stderr(self):
+        drain_thread = getattr(getattr(self, 'process', None), '_stderr_drain_thread', None)
+        if drain_thread is not None:
+            drain_thread.join(timeout=2)
+
     def __init__(self, output_path: str, width: int, height: int,
                  fps: int = 60, codec: Optional[str] = None, bitrate: str = "5000k",
                  audio_path: Optional[str] = None, audio_start: float = 0,
                  audio_duration: Optional[float] = None,
                  audio_fade_in: float = 0, audio_fade_out: float = 0,
-                 volume_adjust_db: float = 0):
+                 volume_adjust_db: float = 0, preset=None):
         self.output_path = output_path
         self.width = width
         self.height = height
@@ -824,7 +923,7 @@ class FFmpegWriter:
         if codec is None:
             codec, _ = detect_hw_encoder()
 
-        encoder_args = get_ffmpeg_encoder_args(codec, bitrate)
+        encoder_args = get_ffmpeg_encoder_args(codec, bitrate, preset)
 
         cmd = [
             get_ffmpeg_binary(
@@ -901,17 +1000,27 @@ class FFmpegWriter:
         # 临时后缀不带 .mp4，不会被 island 的片段扫描（^\d+_*.mp4）误收；
         # 成品名被其他程序占用（播放器/同步盘）时由 close 退让重试替换。
         self._final_output_path = output_path
-        # tmp 名带 pid+线程 id：并发渲染（双页签/刷新后旧线程未死）写同一成品名时
-        # 各写各的 tmp，互不踩踏；成品替换是原子操作，后完成者胜出（内容等价）。
-        self._tmp_output_path = f"{output_path}.{os.getpid()}-{threading.get_ident()}.quadtmp"
+        # 同目录短临时名：既避免并发写同一成品时互踩，也避免深层存档路径超过 Windows 限制。
+        fd, self._tmp_output_path = tempfile.mkstemp(
+            prefix=self._TEMP_PREFIX, suffix=self._TEMP_SUFFIX,
+            dir=os.path.dirname(os.path.abspath(output_path)))
+        os.close(fd)
+        self._finalize_lock = threading.Lock()
         self._finalized = False
+        self._discarded = False
+        with self._active_outputs_lock:
+            self._active_outputs.add(os.path.normcase(os.path.abspath(self._tmp_output_path)))
         # 临时名没有标准扩展名，ffmpeg 无法据此选 muxer，显式指定 mp4 封装
         cmd += ['-f', 'mp4', self._tmp_output_path]
 
         # stdout 无用途（结果直接写临时文件），显式丢弃防止意外阻塞；
         # stderr 由排空线程实时消费，避免管道写满导致的流水线死锁
-        self.process, self._stderr_tail = _start_ffmpeg(
-            cmd, capture_stdout=False, render_job=_ACTIVE_RENDER_JOB)
+        try:
+            self.process, self._stderr_tail = _start_ffmpeg(
+                cmd, capture_stdout=False, render_job=_ACTIVE_RENDER_JOB)
+        except BaseException:
+            self.discard()
+            raise
 
     def write_frame(self, frame: np.ndarray):
         """写入一帧 RGB uint8 数据。"""
@@ -940,34 +1049,48 @@ class FFmpegWriter:
         而这里的 `finally: writer.close()` 会关掉 stdin，让 ffmpeg **正常收尾并返回 0**，
         于是把一段被截断的产物挂上成品名留下（实测：请求 8 秒，产物 1.04 秒、非零字节）。
         """
-        if self._finalized:
-            return
-        self._finalized = True
+        with self._finalize_lock:
+            if self._finalized:
+                return
+            self._finalized = True
+            self._discarded = True
+        self._discard_output()
+
+    def _discard_output(self):
+        """清理本 Writer 拥有的资源，也用于已经进入 close 的失败路径。"""
+        process = getattr(self, 'process', None)
         try:
-            if self.process.stdin:
-                try:
-                    self.process.stdin.close()
-                except Exception:
-                    pass
-            if self.process.poll() is None:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=2)
-                except Exception:
-                    self.process.kill()
+            # 先停子进程，释放正在 write() 的线程；先 close(stdin) 会等待
+            # BufferedWriter 的锁，而写线程可能正等 FFmpeg 消费管道，形成死锁。
+            if process is not None:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=2)
+                else:
+                    process.wait()
+                if process.stdin:
+                    try:
+                        process.stdin.close()
+                    except Exception:
+                        pass
+                self._wait_stderr()
         except Exception as e:
             print(f"[FFmpegWriter] 终止编码器失败（不影响丢弃暂存）: {e}")
         try:
             if os.path.exists(self._tmp_output_path):
-                # 刚 terminate 掉的 ffmpeg 句柄可能还要几十毫秒才释放（实测 WinError 32），
-                # 退让几次；真删不掉也只是留一个 .quadtmp（不带 .mp4，拼接扫描收不到它，
-                # 且 30 分钟以上的旧 tmp 会被 render_all_clips 的清理顺带收掉）。
+                # 先停编码器再删自己的 .quad-*.tmp；文件锁重试失败时由后续过期回收兜底。
                 retry_on_lock(lambda: os.remove(self._tmp_output_path),
                               what=f"删除暂存 {os.path.basename(self._tmp_output_path)}",
                               attempts=4, base_delay=0.1)
         except OSError as e:
             print(f"[FFmpegWriter] 暂存文件没删掉（不阻断收尾）：{e}"
                   f"｜{self._tmp_output_path}")
+        finally:
+            self._release_temp()
 
     @property
     def finalized(self) -> bool:
@@ -983,44 +1106,53 @@ class FFmpegWriter:
         而不是真凶那一段）；勾了「覆盖已存在的视频」时旧文件还躺在原位，陈旧内容被当成
         新渲静默进成片。经典路一直是两道判据（返回码非零即抛 + 产物非零字节），这里补齐。
         """
-        if self._finalized:
-            return
-        self._finalized = True
-        if self.process.stdin:
-            self.process.stdin.close()
-        self.process.wait()
-        if self.process.returncode != 0:
-            stderr = "\n".join(self._stderr_tail)
-            print(f"[FFmpegWriter] FFmpeg 返回码 {self.process.returncode}")
-            if stderr:
-                print(f"[FFmpegWriter] stderr: {stderr[:800]}")
-            print(f"[FFmpegWriter] 失败输出保留在: {self._tmp_output_path}")
-            raise RuntimeError(
-                "FFmpeg 编码失败（返回码 "
-                f"{self.process.returncode}）：{(stderr[-400:] if stderr else '无 stderr 输出')}"
-                f"｜暂存保留在 {os.path.basename(self._tmp_output_path)}")
-        # 编码成功：临时产物原子替换为成品名；成品被占用时退让重试
+        with self._finalize_lock:
+            if self._finalized:
+                if self._discarded:
+                    raise RuntimeError("FFmpegWriter 已丢弃，无法再提交成品")
+                return
+            self._finalized = True
         try:
+            if self.process.stdin:
+                self.process.stdin.close()
+            self.process.wait()
+            self._wait_stderr()
+            if self.process.returncode != 0:
+                stderr = "\n".join(self._stderr_tail)
+                print(f"[FFmpegWriter] FFmpeg 返回码 {self.process.returncode}")
+                if stderr:
+                    print(f"[FFmpegWriter] stderr: {stderr[:800]}")
+                raise RuntimeError(
+                    "FFmpeg 编码失败（返回码 "
+                    f"{self.process.returncode}）：{(stderr[-400:] if stderr else '无 stderr 输出')}"
+                    f"｜输出目标 {self._final_output_path}")
+            # 返回码 0 不等于产物可用：提交前检查，避免空壳覆盖之前的有效成品。
+            try:
+                produced = os.path.getsize(self._tmp_output_path)
+            except OSError:
+                produced = 0
+            if produced <= 0:
+                raise RuntimeError(f"FFmpeg 返回码 0 但产物是 0 字节/不存在："
+                                   f"{self._final_output_path}")
+            # 编码成功：临时产物原子替换为成品名；成品被占用时退让重试。
             retry_on_lock(
                 lambda: os.replace(self._tmp_output_path,
                                    self._final_output_path),
                 what=f"写出 {os.path.basename(self._final_output_path)}")
-        except OSError:
-            print(f"[FFmpegWriter] 成品替换失败（目标可能正被其他程序占用），"
-                  f"完整输出保留在: {self._tmp_output_path}")
+        except BaseException:
+            with self._finalize_lock:
+                self._discarded = True
+            # close 已经占用收尾权，不能再由 discard 的 finalized 守卫跳过清理。
+            self._discard_output()
             raise
-        # 返回码 0 不等于产物可用：0 字节的壳子会被"文件在就算渲过"的判据收进清单
-        try:
-            produced = os.path.getsize(self._final_output_path)
-        except OSError:
-            produced = 0
-        if produced <= 0:
-            raise RuntimeError(f"FFmpeg 返回码 0 但产物是 0 字节/不存在："
-                               f"{self._final_output_path}")
+        finally:
+            self._release_temp()
 
     def __del__(self):
+        # 未显式 close 就进入析构，说明调用方没有确认编码成功；宁可丢弃半成品，
+        # 也不能在析构里偷偷把截断视频提交成成品。
         try:
-            self.close()
+            self.discard()
         except Exception:
             pass
 

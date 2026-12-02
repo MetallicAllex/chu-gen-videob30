@@ -177,8 +177,15 @@ def polite_wait(search_wait_time, attempted):
     旧写法只在下载成功时等待，于是"连续失败"反而变成零间隔连打接口 —— 恰恰是最需要退避
     的场景（风控期越敲越糟）。区间两端相等时 randint 也能取到该值，所以只看下限。
     """
-    if attempted and search_wait_time[0] > 0:
-        time.sleep(random.randint(search_wait_time[0], search_wait_time[1]))
+    if not attempted:
+        return
+    try:
+        low = max(0, int(search_wait_time[0]))
+        high = max(low, int(search_wait_time[1]))
+    except (TypeError, ValueError, IndexError):
+        return
+    if low > 0:
+        time.sleep(random.randint(low, high))
 
 def st_download_video(placeholder, dl_instance, settings, b30_config):
     """批量下载。settings 必须是"下载器实际按它构造"的那份（saved_settings）：
@@ -705,7 +712,7 @@ if not os.path.exists(b30_config_file):
 # 只在确有变化时写盘：这段在页面顶层，每轮 rerun 都会执行，旧写法连"点下一个/动控件"都要
 # 原子替换一次全量 JSON —— 既和后台曲库线程抢 os.replace（PathUtils 那 20 次退让就是为此
 # 存在），也可能凭空弹一次"已更新 N 条"。
-# 注意不能只看 update_count：merge_b50_data 在长短不一致时返回 0 却做的是整份替换。
+# 仅删除记录时 update_count 可能为 0，仍要比较列表长度以保存缩短后的索引。
 old_index = load_config(b30_config_file)
 merged_b30_config, update_count = merge_b50_data(load_config(b50_data_file), old_index)
 if update_count > 0 or len(merged_b30_config) != len(old_index):
